@@ -69,7 +69,9 @@ pub struct GlobalConfig {
     pub intercept_dns: u8,
     /// 1 = intercept non-DNS UDP traffic to local UDP proxy port.
     pub intercept_udp: u8,
-    pub _pad0: [u8; 3],
+    /// 1 = Leak Prevention / Fail-Close mode (block traffic instead of falling back to direct).
+    pub leak_prevention: u8,
+    pub _pad0: [u8; 2],
     /// Local IPv4 proxy TCP listener port in host byte order.
     pub proxy_port_v4: u16,
     /// Local IPv6 proxy TCP listener port in host byte order.
@@ -96,7 +98,8 @@ impl GlobalConfig {
             track_direct_stats: 1,
             intercept_dns: 1,
             intercept_udp: 1,
-            _pad0: [0; 3],
+            leak_prevention: 0,
+            _pad0: [0; 2],
             proxy_port_v4: 10888,
             proxy_port_v6: 10889,
             udp_proxy_port_v4: 10890,

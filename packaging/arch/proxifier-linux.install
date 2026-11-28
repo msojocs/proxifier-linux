@@ -1,0 +1,14 @@
+post_install() {
+  systemd-sysusers /usr/lib/sysusers.d/proxifier.conf >/dev/null 2>&1 || true
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/proxifier.conf >/dev/null 2>&1 || true
+  chown root:proxifier /etc/proxifier/config.toml 2>/dev/null || true
+  chmod 0640 /etc/proxifier/config.toml 2>/dev/null || true
+  echo "==> Add your user to the 'proxifier' group to control proxifierd from proxifier-ui:"
+  echo "    sudo usermod -aG proxifier \$USER"
+  echo "==> Enable the service: sudo systemctl enable --now proxifierd"
+}
+
+pre_remove() {
+  systemctl stop proxifierd.service 2>/dev/null || true
+  systemctl disable proxifierd.service 2>/dev/null || true
+}

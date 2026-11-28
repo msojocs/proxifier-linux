@@ -12,6 +12,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use crate::config::{ProxyAuthConfig, ProxyProtocol, ProxyServerConfig};
+use crate::credentials::CredentialStore;
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -73,6 +74,17 @@ pub async fn connect_tcp_with_mark(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
+    connect_tcp_with_options(addr, mark, None, connect_timeout).await
+}
+
+/// Opens a TCP connection to `addr` with optional `SO_MARK` and `SO_BINDTODEVICE`
+/// applied BEFORE `connect()`.
+pub async fn connect_tcp_with_options(
+    addr: SocketAddr,
+    mark: Option<u32>,
+    interface: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<TcpStream, ProxyError> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -93,6 +105,11 @@ pub async fn connect_tcp_with_mark(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(iface) = interface.map(str::trim).filter(|s| !s.is_empty()) {
+        sock.bind_device(Some(iface.as_bytes()))?;
+    }
+
     let std_socket: std::net::TcpStream = sock.into();
     #[cfg(unix)]
     let tokio_sock = {
@@ -111,6 +128,15 @@ pub async fn connect_tcp_with_mark(
 /// Binds a non-blocking UDP socket with `SO_MARK` applied BEFORE any `send_to()`,
 /// preventing daemon outbound DNS & UDP traffic from looping back through eBPF.
 pub fn bind_udp_with_mark(bind_addr: SocketAddr, mark: Option<u32>) -> Result<UdpSocket, ProxyError> {
+    bind_udp_with_options(bind_addr, mark, None)
+}
+
+/// Binds a non-blocking UDP socket with optional `SO_MARK` and `SO_BINDTODEVICE`.
+pub fn bind_udp_with_options(
+    bind_addr: SocketAddr,
+    mark: Option<u32>,
+    interface: Option<&str>,
+) -> Result<UdpSocket, ProxyError> {
     let domain = match bind_addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -126,9 +152,28 @@ pub fn bind_udp_with_mark(bind_addr: SocketAddr, mark: Option<u32>) -> Result<Ud
         return Err(ProxyError::Io(err));
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(iface) = interface.map(str::trim).filter(|s| !s.is_empty()) {
+        sock.bind_device(Some(iface.as_bytes()))?;
+    }
+
     sock.bind(&bind_addr.into())?;
     let std_udp: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_udp)?)
+}
+
+fn resolve_proxy_auth(auth: Option<&ProxyAuthConfig>) -> Option<ProxyAuthConfig> {
+    let a = auth?;
+    if a.credential_ref.is_some() {
+        let store = CredentialStore::default_system_or_user();
+        match store.resolve_auth(a) {
+            Ok(resolved) => return Some(resolved),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to resolve proxy credential_ref; falling back to inline auth");
+            }
+        }
+    }
+    Some(a.clone())
 }
 
 /// Performs a proxy protocol handshake over an already-established transport stream
@@ -139,10 +184,11 @@ pub async fn handshake_over_stream(
     target: &TargetAddr,
     handshake_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
+    let resolved_auth = resolve_proxy_auth(proxy.auth.as_ref());
     match proxy.protocol {
         ProxyProtocol::Socks5 => {
             let dialer = Socks5Dialer {
-                auth: proxy.auth.clone(),
+                auth: resolved_auth,
             };
             timeout(handshake_timeout, dialer.handshake(stream, target))
                 .await
@@ -150,7 +196,7 @@ pub async fn handshake_over_stream(
         }
         ProxyProtocol::Socks4 => {
             let dialer = Socks4Dialer {
-                userid: proxy.auth.as_ref().map(|a| a.username.clone()),
+                userid: resolved_auth.as_ref().map(|a| a.username.clone()),
                 socks4a: false,
             };
             timeout(handshake_timeout, dialer.handshake(stream, target))
@@ -159,7 +205,7 @@ pub async fn handshake_over_stream(
         }
         ProxyProtocol::Socks4a => {
             let dialer = Socks4Dialer {
-                userid: proxy.auth.as_ref().map(|a| a.username.clone()),
+                userid: resolved_auth.as_ref().map(|a| a.username.clone()),
                 socks4a: true,
             };
             timeout(handshake_timeout, dialer.handshake(stream, target))
@@ -168,7 +214,7 @@ pub async fn handshake_over_stream(
         }
         ProxyProtocol::HttpConnect => {
             let dialer = HttpConnectDialer {
-                auth: proxy.auth.clone(),
+                auth: resolved_auth,
             };
             timeout(handshake_timeout, dialer.handshake(stream, target))
                 .await
@@ -184,8 +230,21 @@ pub async fn dial_via_proxy(
     target: &TargetAddr,
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
+    dial_via_proxy_with_interface(proxy, target, None, connect_timeout).await
+}
+
+/// Connects to a configured proxy server with optional `SO_BINDTODEVICE` interface binding.
+pub async fn dial_via_proxy_with_interface(
+    proxy: &ProxyServerConfig,
+    target: &TargetAddr,
+    default_interface: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<TcpStream, ProxyError> {
     let proxy_addr = resolve_proxy_addr(proxy).await?;
-    let stream = connect_tcp_with_mark(proxy_addr, Some(PROXIFIER_SO_MARK), connect_timeout).await?;
+    let iface = proxy.interface.as_deref().or(default_interface);
+    let stream =
+        connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
+            .await?;
     handshake_over_stream(proxy, stream, target, connect_timeout).await
 }
 
@@ -390,6 +449,14 @@ impl Socks5UdpSession {
         proxy: &ProxyServerConfig,
         connect_timeout: Duration,
     ) -> Result<Self, ProxyError> {
+        Self::establish_with_interface(proxy, None, connect_timeout).await
+    }
+
+    pub async fn establish_with_interface(
+        proxy: &ProxyServerConfig,
+        default_interface: Option<&str>,
+        connect_timeout: Duration,
+    ) -> Result<Self, ProxyError> {
         if proxy.protocol != ProxyProtocol::Socks5 {
             return Err(ProxyError::Udp(format!(
                 "proxy '{}' protocol {:?} does not support UDP ASSOCIATE (requires SOCKS5)",
@@ -398,11 +465,13 @@ impl Socks5UdpSession {
         }
 
         let proxy_addr = resolve_proxy_addr(proxy).await?;
+        let iface = proxy.interface.as_deref().or(default_interface);
         let mut control =
-            connect_tcp_with_mark(proxy_addr, Some(PROXIFIER_SO_MARK), connect_timeout).await?;
+            connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
+                .await?;
 
         let dialer = Socks5Dialer {
-            auth: proxy.auth.clone(),
+            auth: resolve_proxy_auth(proxy.auth.as_ref()),
         };
         timeout(connect_timeout, dialer.negotiate_auth(&mut control))
             .await
@@ -439,7 +508,7 @@ impl Socks5UdpSession {
             SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
             SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
         };
-        let udp_socket = bind_udp_with_mark(bind_addr, Some(PROXIFIER_SO_MARK))?;
+        let udp_socket = bind_udp_with_options(bind_addr, Some(PROXIFIER_SO_MARK), iface)?;
         udp_socket.connect(relay_addr).await?;
 
         Ok(Self {
@@ -740,8 +809,10 @@ mod tests {
             auth: Some(ProxyAuthConfig {
                 username: "alice".into(),
                 password: "secret".into(),
+                credential_ref: None,
             }),
             label: None,
+            interface: None,
         };
 
         let target = TargetAddr::Socket("93.184.216.34:443".parse().unwrap());
@@ -779,6 +850,7 @@ mod tests {
             port: proxy_addr.port(),
             auth: None,
             label: None,
+            interface: None,
         };
         let target = TargetAddr::Domain("example.com".into(), 443);
         let _stream = dial_via_proxy(&proxy_cfg, &target, Duration::from_secs(5))
@@ -826,6 +898,7 @@ mod tests {
             port: tcp_addr.port(),
             auth: None,
             label: None,
+            interface: None,
         };
 
         let sess = Socks5UdpSession::establish(&proxy_cfg, Duration::from_secs(5))
@@ -884,8 +957,10 @@ mod tests {
             auth: Some(ProxyAuthConfig {
                 username: "bob".into(),
                 password: "pw".into(),
+                credential_ref: None,
             }),
             label: None,
+            interface: None,
         };
 
         let target = TargetAddr::Domain("example.com".into(), 443);

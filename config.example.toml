@@ -1,4 +1,4 @@
-name = "Default Phase 2 Profile"
+name = "Default Phase 4 Profile"
 
 [daemon]
 listen_port_v4 = 10888
@@ -15,6 +15,12 @@ sniff_http_host = true
 track_direct_stats = true
 stats_report_interval_ms = 1000
 connect_timeout_secs = 10
+# Optional SO_BINDTODEVICE outbound interface (e.g. "eth0", "wg0")
+# outbound_interface = "eth0"
+# Strict DNS/IP Leak Prevention (Kill-Switch / Fail-Close mode)
+leak_prevention = false
+# Allowed Unix group for mutating IPC operations (SO_PEERCRED)
+ipc_allowed_group = "proxifier"
 
 [dns]
 enabled = true
@@ -35,10 +41,12 @@ address = "127.0.0.1"
 port = 1080
 label = "Local SOCKS5"
 
-# Optional authentication:
+# Optional authentication (inline or via 0600 / Secret Service credential_ref):
 # [proxies.auth]
 # username = "user"
-# password = "password"
+# credential_ref = "local-socks5-cred"
+# Optional per-proxy SO_BINDTODEVICE override:
+# interface = "wg0"
 
 [[proxies]]
 id = "corp-http"
@@ -96,6 +104,14 @@ applications = ["chrome", "chromium"]
 target_ports = ["443"]
 protocols = ["udp"]
 action = { type = "proxy", proxy_id = "local-socks5" }
+
+# Container / Cgroup v2 / UID rule example
+[[rules]]
+name = "Docker Containers Direct"
+cgroups = ["/system.slice/docker-*.scope", "*/libpod-*.scope"]
+# container_ids = ["deadbeef1234"]
+# uids = ["1000", "2000-2500"]
+action = { type = "direct" }
 
 [[rules]]
 name = "Block Example Telemetry"

@@ -198,6 +198,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         target_hosts: split_semicolon(&hosts_raw),
                                         target_ports: split_semicolon(&ports_raw),
                                         protocols: Vec::new(),
+                                        uids: Vec::new(),
+                                        cgroups: Vec::new(),
+                                        container_ids: Vec::new(),
                                         action,
                                     };
                                     this.save_profile_mutation(|p| p.rules.push(rule));

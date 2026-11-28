@@ -82,6 +82,16 @@ pub struct DaemonConfig {
     /// Upstream connection timeout in seconds.
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    /// Optional outbound network interface name for `SO_BINDTODEVICE` (e.g. `eth0`, `wg0`).
+    #[serde(default)]
+    pub outbound_interface: Option<String>,
+    /// Strict Leak Prevention / Kill-Switch (Fail-Close) mode.
+    /// Prevents direct fallback on proxy/chain failure and blocks non-proxy leaks.
+    #[serde(default)]
+    pub leak_prevention: bool,
+    /// Allowed Unix group name for IPC mutating operations (`SO_PEERCRED` check).
+    #[serde(default = "default_ipc_allowed_group")]
+    pub ipc_allowed_group: Option<String>,
 }
 
 fn default_listen_port_v4() -> u16 {
@@ -117,6 +127,9 @@ fn default_stats_interval_ms() -> u64 {
 fn default_connect_timeout_secs() -> u64 {
     10
 }
+fn default_ipc_allowed_group() -> Option<String> {
+    Some("proxifier".to_string())
+}
 
 impl Default for DaemonConfig {
     fn default() -> Self {
@@ -135,6 +148,9 @@ impl Default for DaemonConfig {
             track_direct_stats: true,
             stats_report_interval_ms: default_stats_interval_ms(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            outbound_interface: None,
+            leak_prevention: false,
+            ipc_allowed_group: default_ipc_allowed_group(),
         }
     }
 }
@@ -234,7 +250,11 @@ pub enum ProxyProtocol {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyAuthConfig {
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    /// Optional reference ID into the secure credential store (Secret Service / 0600 keystore).
+    #[serde(default)]
+    pub credential_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +267,9 @@ pub struct ProxyServerConfig {
     pub auth: Option<ProxyAuthConfig>,
     #[serde(default)]
     pub label: Option<String>,
+    /// Optional outbound network interface override for `SO_BINDTODEVICE`.
+    #[serde(default)]
+    pub interface: Option<String>,
 }
 
 impl ProxyServerConfig {
@@ -344,6 +367,15 @@ pub struct RuleConfig {
     /// Transport protocols (`tcp`, `udp`; empty = Any).
     #[serde(default)]
     pub protocols: Vec<RuleProtocol>,
+    /// Linux user IDs or UID ranges (e.g. `"1000"`, `"1000-2000"`; empty = Any).
+    #[serde(default)]
+    pub uids: Vec<String>,
+    /// Cgroup v2 path patterns (exact or glob, e.g. `"/system.slice/docker-*.scope"`; empty = Any).
+    #[serde(default)]
+    pub cgroups: Vec<String>,
+    /// Container ID patterns (prefix or glob, e.g. `"a1b2c3*"`; empty = Any).
+    #[serde(default)]
+    pub container_ids: Vec<String>,
     pub action: RuleAction,
 }
 

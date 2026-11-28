@@ -12,8 +12,8 @@ use tracing::{info, warn};
 
 use crate::config::{ProfileConfig, ProxyChainConfig, ProxyChainType, ProxyServerConfig};
 use crate::proxy::{
-    connect_tcp_with_mark, dial_via_proxy, handshake_over_stream, proxy_endpoint_target,
-    resolve_proxy_addr, ProxyError, TargetAddr,
+    connect_tcp_with_options, dial_via_proxy_with_interface, handshake_over_stream,
+    proxy_endpoint_target, resolve_proxy_addr, ProxyError, TargetAddr,
 };
 
 #[derive(Debug, Error)]
@@ -70,6 +70,8 @@ pub struct ChainManager {
     proxies: HashMap<String, ProxyServerConfig>,
     chains: HashMap<String, ProxyChainConfig>,
     default_timeout: Duration,
+    outbound_interface: Option<String>,
+    leak_prevention: bool,
     health: Mutex<HashMap<String, ProxyHealth>>,
     rr_counters: HashMap<String, AtomicUsize>,
 }
@@ -94,6 +96,8 @@ impl ChainManager {
             proxies,
             chains,
             default_timeout: Duration::from_secs(profile.daemon.connect_timeout_secs),
+            outbound_interface: profile.daemon.outbound_interface.clone(),
+            leak_prevention: profile.daemon.leak_prevention,
             health: Mutex::new(health),
             rr_counters,
         }
@@ -208,11 +212,20 @@ impl ChainManager {
             hops.push(p);
         }
 
-        // Connect to the first hop with anti-loop SO_MARK.
+        // Connect to the first hop with anti-loop SO_MARK and optional SO_BINDTODEVICE.
         let first = hops[0];
         let first_addr = resolve_proxy_addr(first).await?;
-        let mut stream =
-            connect_tcp_with_mark(first_addr, Some(PROXIFIER_SO_MARK), hop_timeout).await?;
+        let first_iface = first
+            .interface
+            .as_deref()
+            .or(self.outbound_interface.as_deref());
+        let mut stream = connect_tcp_with_options(
+            first_addr,
+            Some(PROXIFIER_SO_MARK),
+            first_iface,
+            hop_timeout,
+        )
+        .await?;
 
         // Chain intermediate hops: hop[i] tunnels to hop[i+1]
         for i in 0..hops.len() - 1 {
@@ -327,7 +340,14 @@ impl ChainManager {
     ) -> Result<ChainDialOutcome, ChainError> {
         let mut last_error = String::from("no candidates attempted");
         for proxy in candidates {
-            match dial_via_proxy(proxy, target, hop_timeout).await {
+            match dial_via_proxy_with_interface(
+                proxy,
+                target,
+                self.outbound_interface.as_deref(),
+                hop_timeout,
+            )
+            .await
+            {
                 Ok(stream) => {
                     self.mark_healthy(&proxy.id);
                     return Ok(ChainDialOutcome {
@@ -343,7 +363,7 @@ impl ChainManager {
             }
         }
 
-        if chain.fallback_direct {
+        if chain.fallback_direct && !self.leak_prevention {
             let direct_addr = match (direct_fallback_addr, target) {
                 (Some(addr), _) => Some(addr),
                 (None, TargetAddr::Socket(addr)) => Some(*addr),
@@ -360,8 +380,13 @@ impl ChainManager {
                     dst = %addr,
                     "all chain proxies failed; falling back to Direct"
                 );
-                let stream =
-                    connect_tcp_with_mark(addr, Some(PROXIFIER_SO_MARK), hop_timeout).await?;
+                let stream = connect_tcp_with_options(
+                    addr,
+                    Some(PROXIFIER_SO_MARK),
+                    self.outbound_interface.as_deref(),
+                    hop_timeout,
+                )
+                .await?;
                 return Ok(ChainDialOutcome {
                     stream,
                     via: format!("{} (Direct fallback)", chain.id),
@@ -405,9 +430,13 @@ impl ChainManager {
                         continue;
                     };
                     if let Ok(addr) = resolve_proxy_addr(&proxy).await
-                        && connect_tcp_with_mark(
+                        && connect_tcp_with_options(
                             addr,
                             Some(PROXIFIER_SO_MARK),
+                            proxy
+                                .interface
+                                .as_deref()
+                                .or(self.outbound_interface.as_deref()),
                             Duration::from_secs(5),
                         )
                         .await

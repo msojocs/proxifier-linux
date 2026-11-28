@@ -6,6 +6,7 @@ members = [
     "crates/proxifier-ipc",
     "crates/proxifier-daemon",
     "crates/proxifier-cli",
+    "crates/proxifier-run",
     "crates/proxifier-ui",
     "xtask",
 ]

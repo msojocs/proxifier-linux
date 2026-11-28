@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use proxifier_common::PROXIFIER_SO_MARK;
 use proxifier_core::config::{ProfileConfig, ProxyProtocol, RuleAction, RuleProtocol};
 use proxifier_core::proxy::{
-    bind_udp_with_mark, decode_ebpf_addr, Socks5UdpSession, TargetAddr,
+    bind_udp_with_options, decode_ebpf_addr, Socks5UdpSession, TargetAddr,
 };
 use proxifier_core::rules::MatchContext;
 use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent};
@@ -125,6 +125,9 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
             dst_host,
             dst_port: orig_dst.port(),
             protocol: RuleProtocol::Udp,
+            uid: Some(meta.uid),
+            cgroup_path: proc_info.cgroup_path.as_deref(),
+            container_id: proc_info.container_id.as_deref(),
         });
 
         let target = match &resolved_domain {
@@ -202,6 +205,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         let sessions_clone = Arc::clone(&sessions);
         let ctx_clone = Arc::clone(&ctx);
         let connect_timeout = Duration::from_secs(rt.profile.daemon.connect_timeout_secs);
+        let outbound_iface = rt.profile.daemon.outbound_interface.clone();
 
         tokio::spawn(async move {
             let (tx_bytes, rx_bytes, status) = run_udp_session(
@@ -210,6 +214,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 target,
                 orig_dst,
                 udp_proxy,
+                outbound_iface,
                 connect_timeout,
                 rx,
             )
@@ -229,12 +234,14 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_udp_session(
     listener: Arc<UdpSocket>,
     client_peer: SocketAddr,
     target: TargetAddr,
     orig_dst: SocketAddr,
     udp_proxy: Option<proxifier_core::config::ProxyServerConfig>,
+    outbound_iface: Option<String>,
     connect_timeout: Duration,
     mut rx_from_client: mpsc::Receiver<Vec<u8>>,
 ) -> (u64, u64, ConnectionStatus) {
@@ -243,7 +250,13 @@ async fn run_udp_session(
     let mut rx_bytes = 0u64;
 
     if let Some(proxy_cfg) = udp_proxy {
-        let session = match Socks5UdpSession::establish(&proxy_cfg, connect_timeout).await {
+        let session = match Socks5UdpSession::establish_with_interface(
+            &proxy_cfg,
+            outbound_iface.as_deref(),
+            connect_timeout,
+        )
+        .await
+        {
             Ok(s) => s,
             Err(err) => {
                 debug!(proxy = %proxy_cfg.id, target = %target, "SOCKS5 UDP ASSOCIATE failed: {err}");
@@ -286,7 +299,11 @@ async fn run_udp_session(
         SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let Ok(upstream) = bind_udp_with_mark(bind_addr, Some(PROXIFIER_SO_MARK)) else {
+    let Ok(upstream) = bind_udp_with_options(
+        bind_addr,
+        Some(PROXIFIER_SO_MARK),
+        outbound_iface.as_deref(),
+    ) else {
         return (0, 0, ConnectionStatus::Error);
     };
     if upstream.connect(orig_dst).await.is_err() {

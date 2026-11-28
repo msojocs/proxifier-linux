@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Proxifier for Linux</vendor>
+  <vendor_url>https://github.com/msojocs/proxifier-linux</vendor_url>
+
+  <action id="org.proxifier.linux.manage-daemon">
+    <description>Manage the Proxifier for Linux daemon</description>
+    <message>Authentication is required to start, stop, or restart proxifierd</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.proxifier.linux.modify-rules">
+    <description>Modify Proxifier for Linux routing rules and proxies</description>
+    <message>Authentication is required to modify system-wide proxy rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.proxifier.linux.toggle-killswitch">
+    <description>Toggle DNS/IP Leak Prevention (Kill-Switch)</description>
+    <message>Authentication is required to change Leak Prevention mode</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

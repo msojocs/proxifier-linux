@@ -1,0 +1,16 @@
+[package]
+name = "proxifier-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "proxifier-run"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+proxifier-core.workspace = true
+proxifier-ipc.workspace = true
+tokio.workspace = true

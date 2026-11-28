@@ -4,21 +4,17 @@
 
 完整调研与架构设计请查阅 [docs/README.md](./docs/README.md)。
 
-## 当前进度：Phase 3 完成（`gpui-kit` 原生桌面客户端 + 完整内核与代理引擎）
+## 当前进度：Phase 4 完成（生产级增强、安全加固与发行版打包）
 
-- **`crates/proxifier-common`**：`#![no_std]` 内核/用户态共享 `#[repr(C)]` 结构与常量定义
-- **`crates/proxifier-ebpf`**：纯 Rust eBPF 内核程序（12 个 cgroup v2 Hook：`connect4/6`、`sendmsg4/6`、`recvmsg4/6`、`getpeername4/6`、`sock_ops`、`getsockopt`、`cgroup_skb/egress|ingress`、`LpmTrie`、`RingBuf`；支持 `:53` 与 `systemd-resolved` `127.0.0.53:53` 拦截）
-- **`crates/proxifier-core`**：TOML Profile、自顶向下规则引擎 + 内核下推编译器、SOCKS5 (TCP + UDP ASSOCIATE) / SOCKS4(A) / HTTP CONNECT、代理链（Simple / Redundancy / LoadBalancing）、内置 DNS & Fake-IP 引擎、TLS SNI / HTTP Host 首包嗅探、并发 Proxy Checker
-- **`crates/proxifier-ipc`**：长度前缀 JSON over Unix Domain Socket 协议（含配置读取/热保存、事件流与每秒速率采样推送）
-- **`crates/proxifier-daemon`**：`proxifierd` 特权守护进程（Aya 12-Hook 加载器、`ArcSwap` 无锁热重载、Fail-Open 自动摘除、TCP/UDP/DNS 透明服务、连接管理与 IPC 服务端）
-- **`crates/proxifier-ui`**：基于 **`gpui-kit`**（GPUI + Vulkan + Wayland/X11）的原生桌面客户端：
-  - 实时虚拟化连接监控表（搜索/仅活跃筛选、状态标签、一键 Kill / Block / Direct）
-  - GPU 加速实时上下行吞吐面积图（`AreaChart`）与按应用 / 按代理统计面板
-  - 规则可视化管理器（优先级上下移动、行内启停、快速添加、交互式 Rule Simulator 干跑器）
-  - 代理服务器与代理链管理 + 内置 Proxy Checker 诊断面板
-  - DNS 模式切换（Proxy Fake-IP / Local / Auto）与实时 Fake-IP 映射缓存表
-  - 可拖拽调整/折叠的底部实时图表与日志 Dock、暗/亮主题切换、Linux `ksni` 系统托盘
-- **`crates/proxifier-cli`**：`proxifier-cli` 命令行控制工具
+- **`crates/proxifier-common`**：`#![no_std]` 内核/用户态共享 `#[repr(C)]` 结构与常量定义（含 Kill-Switch / Leak Prevention 配置）
+- **`crates/proxifier-ebpf`**：纯 Rust eBPF 内核程序（12 个 cgroup v2 Hook：`connect4/6`、`sendmsg4/6`、`recvmsg4/6`、`getpeername4/6`、`sock_ops`、`getsockopt`、`cgroup_skb/egress|ingress`、`LpmTrie`、`RingBuf`；支持 `:53` 与 `127.0.0.53:53` 拦截及 Fail-Open / Fail-Close 切换）
+- **`crates/proxifier-core`**：TOML Profile、Proxifier `.ppx`（XML）配置导入器、自顶向下规则引擎（支持 App / Host / Port / Protocol / **UID / Cgroup v2 / Container ID**）、SOCKS5 (TCP + UDP ASSOCIATE) / SOCKS4(A) / HTTP CONNECT、`SO_BINDTODEVICE` 出站网卡绑定、代理链（Simple / Redundancy / LoadBalancing）、内置 DNS & Fake-IP 引擎、TLS SNI / HTTP Host 首包嗅探、并发 Proxy Checker、`0600` / Secret Service 凭据库
+- **`crates/proxifier-ipc`**：长度前缀 JSON over Unix Domain Socket 协议（含 `SO_PEERCRED` 权限校验、Kill-Switch 开关、配置热保存与实时事件流）
+- **`crates/proxifier-daemon`**：`proxifierd` 特权守护进程（Aya 12-Hook 加载器、`ArcSwap` 无锁热重载、`/proc/<pid>/cgroup` 容器识别、Fail-Open 自动摘除与 Leak Prevention 防泄露、TCP/UDP/DNS 透明服务）
+- **`crates/proxifier-ui`**：基于 **`gpui-kit`**（GPUI + Vulkan + Wayland/X11）的原生桌面客户端（虚拟化连接表、实时吞吐图表、规则编辑器与模拟器、代理/链管理、Proxy Checker、DNS/Fake-IP 面板、Kill-Switch 开关、暗/亮主题、`ksni` 托盘）
+- **`crates/proxifier-cli`**：`proxifier-cli` 命令行控制工具（支持 `status`/`kill-switch`/`import-ppx`/`cred`/`check`/`simulate`/`watch` 等）
+- **`crates/proxifier-run`**：`proxifier-run` 单进程树手动代理启动器（基于 cgroup v2 临时作用域与环境变量双保险）
+- **`packaging/` & `tests/`**：最小权限 `systemd` 服务、`sysusers`/`tmpfiles`、`Polkit` 策略、`.desktop` 启动器、`.deb` / `.rpm` / Arch `PKGBUILD` / Tarball 打包脚本与 Linux Network Namespace 端到端集成测试（`tests/netns_e2e.sh`）
 - **`xtask`**：一键编译 eBPF 字节码与用户态 Workspace
 
 ## 构建前置条件

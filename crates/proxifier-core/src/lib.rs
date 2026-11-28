@@ -1,7 +1,9 @@
 pub mod chain;
 pub mod checker;
 pub mod config;
+pub mod credentials;
 pub mod dns;
+pub mod ppx;
 pub mod proxy;
 pub mod rules;
 pub mod sniff;

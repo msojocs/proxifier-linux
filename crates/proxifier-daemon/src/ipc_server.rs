@@ -62,7 +62,8 @@ pub fn spawn_ipc_server(bound: BoundIpcListener, ctx: Arc<DaemonContext>) {
 }
 
 async fn handle_ipc_client(mut stream: UnixStream, ctx: Arc<DaemonContext>) {
-    if let Ok(cred) = stream.peer_cred() {
+    let peer_cred = stream.peer_cred().ok();
+    if let Some(ref cred) = peer_cred {
         debug!(
             uid = cred.uid(),
             gid = cred.gid(),
@@ -100,11 +101,100 @@ async fn handle_ipc_client(mut stream: UnixStream, ctx: Arc<DaemonContext>) {
             }
         }
 
-        let resp = dispatch_request(req, &ctx).await;
+        let resp = if is_mutating_request(&req) {
+            let allowed_group = ctx.active.load().profile.daemon.ipc_allowed_group.clone();
+            let authorized = peer_cred.as_ref().is_some_and(|c| {
+                is_peer_authorized(c.uid(), c.gid(), allowed_group.as_deref())
+            });
+            if !authorized {
+                warn!(
+                    uid = ?peer_cred.as_ref().map(|c| c.uid()),
+                    gid = ?peer_cred.as_ref().map(|c| c.gid()),
+                    "rejected unauthorized mutating IPC request via SO_PEERCRED"
+                );
+                IpcResponse::Error {
+                    message: "permission denied: peer uid/gid is not authorized to modify proxifierd (join the 'proxifier' group or run as root)".into(),
+                }
+            } else {
+                dispatch_request(req, &ctx).await
+            }
+        } else {
+            dispatch_request(req, &ctx).await
+        };
+
         if write_frame(&mut stream, &resp).await.is_err() {
             break;
         }
     }
+}
+
+fn is_mutating_request(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::SaveProfile { .. }
+            | IpcRequest::SetEnabled { .. }
+            | IpcRequest::SetLeakPrevention { .. }
+            | IpcRequest::ReloadProfile
+            | IpcRequest::SwitchProfile { .. }
+            | IpcRequest::KillConnection { .. }
+    )
+}
+
+/// Validates local Unix peer credentials (`SO_PEERCRED`):
+/// allows `root` (uid 0), the daemon's own effective UID, or members of `allowed_group`.
+pub fn is_peer_authorized(peer_uid: u32, peer_gid: u32, allowed_group: Option<&str>) -> bool {
+    if peer_uid == 0 {
+        return true;
+    }
+    let daemon_euid = unsafe { libc::geteuid() };
+    if peer_uid == daemon_euid {
+        return true;
+    }
+    let Some(group_name) = allowed_group.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    is_uid_or_gid_in_group(peer_uid, peer_gid, group_name)
+}
+
+fn is_uid_or_gid_in_group(uid: u32, gid: u32, group_name: &str) -> bool {
+    let Ok(group_file) = std::fs::read_to_string("/etc/group") else {
+        return false;
+    };
+    let username = lookup_username_by_uid(uid);
+    for line in group_file.lines() {
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if name != group_name {
+            continue;
+        }
+        let _passwd = parts.next();
+        let group_gid = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if group_gid == Some(gid) {
+            return true;
+        }
+        if let (Some(members), Some(user)) = (parts.next(), &username)
+            && members.split(',').any(|m| m.trim() == user)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn lookup_username_by_uid(uid: u32) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        let entry_uid = parts.next()?.parse::<u32>().ok()?;
+        if entry_uid == uid {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
@@ -124,6 +214,17 @@ async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
                 message: format!(
                     "interception {}",
                     if enabled { "enabled" } else { "paused" }
+                ),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("{err:#}"),
+            },
+        },
+        IpcRequest::SetLeakPrevention { enabled } => match ctx.set_leak_prevention(enabled) {
+            Ok(()) => IpcResponse::Ack {
+                message: format!(
+                    "leak prevention (kill-switch) {}",
+                    if enabled { "ENABLED" } else { "DISABLED" }
                 ),
             },
             Err(err) => IpcResponse::Error {
@@ -197,6 +298,9 @@ async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
             dst_host,
             dst_port,
             protocol,
+            uid,
+            cgroup_path,
+            container_id,
         } => {
             let ip: IpAddr = match dst_ip.parse() {
                 Ok(ip) => ip,
@@ -214,6 +318,9 @@ async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
                 dst_host: dst_host.as_deref(),
                 dst_port,
                 protocol,
+                uid,
+                cgroup_path: cgroup_path.as_deref(),
+                container_id: container_id.as_deref(),
             });
             IpcResponse::SimulateResult {
                 rule_name: m.rule_name,
@@ -310,6 +417,9 @@ action = { type = "proxy", proxy_id = "s5" }
                 dst_host: Some("api.github.com".into()),
                 dst_port: 443,
                 protocol: RuleProtocol::Tcp,
+                uid: Some(1000),
+                cgroup_path: None,
+                container_id: None,
             })
             .await
             .unwrap();
@@ -319,6 +429,15 @@ action = { type = "proxy", proxy_id = "s5" }
             }
             other => panic!("unexpected simulate response: {other:?}"),
         }
+
+        // Toggle leak prevention via IPC (current user is authorized as daemon owner)
+        let ks = client
+            .request(&IpcRequest::SetLeakPrevention { enabled: true })
+            .await
+            .unwrap();
+        assert!(matches!(ks, IpcResponse::Ack { .. }));
+        assert!(is_peer_authorized(0, 0, Some("proxifier")));
+        assert!(!is_peer_authorized(65534, 65534, Some("nonexistent-group-xyz")));
 
         let _ = std::fs::remove_file(&sock_path);
     }

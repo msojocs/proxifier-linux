@@ -19,6 +19,8 @@ pub enum RuleError {
     InvalidHost(String),
     #[error("invalid port specification '{0}'")]
     InvalidPort(String),
+    #[error("invalid UID specification '{0}'")]
+    InvalidUid(String),
 }
 
 /// Connection attributes evaluated against compiled proxification rules.
@@ -36,6 +38,12 @@ pub struct MatchContext<'a> {
     pub dst_port: u16,
     /// Transport protocol (`Tcp` or `Udp`).
     pub protocol: RuleProtocol,
+    /// Optional Linux user ID of the originating process.
+    pub uid: Option<u32>,
+    /// Optional Linux cgroup v2 path of the originating process (from `/proc/<pid>/cgroup`).
+    pub cgroup_path: Option<&'a str>,
+    /// Optional container ID extracted from the cgroup path (Docker / containerd / Podman / LXC).
+    pub container_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +287,90 @@ impl PortRange {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UidRange {
+    start: u32,
+    end: u32,
+}
+
+impl UidRange {
+    fn parse_list(specs: &[String]) -> Result<Vec<Self>, RuleError> {
+        let mut ranges = Vec::new();
+        for spec in specs {
+            for token in spec.split([';', ',']) {
+                let t = token.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some((a, b)) = t.split_once('-') {
+                    let start: u32 = a
+                        .trim()
+                        .parse()
+                        .map_err(|_| RuleError::InvalidUid(t.to_string()))?;
+                    let end: u32 = b
+                        .trim()
+                        .parse()
+                        .map_err(|_| RuleError::InvalidUid(t.to_string()))?;
+                    if start > end {
+                        return Err(RuleError::InvalidUid(t.to_string()));
+                    }
+                    ranges.push(Self { start, end });
+                } else {
+                    let uid: u32 = t
+                        .parse()
+                        .map_err(|_| RuleError::InvalidUid(t.to_string()))?;
+                    ranges.push(Self {
+                        start: uid,
+                        end: uid,
+                    });
+                }
+            }
+        }
+        Ok(ranges)
+    }
+
+    #[inline]
+    fn contains(&self, uid: u32) -> bool {
+        uid >= self.start && uid <= self.end
+    }
+}
+
+#[derive(Debug)]
+enum TextPattern {
+    Exact(String),
+    Prefix(String),
+    Glob(GlobMatcher),
+}
+
+impl TextPattern {
+    fn parse(raw: &str, prefix_match_if_plain: bool) -> Result<Self, RuleError> {
+        let s = raw.trim();
+        if s.contains('*') || s.contains('?') || s.contains('[') {
+            let matcher = GlobBuilder::new(s)
+                .case_insensitive(false)
+                .build()
+                .map_err(|source| RuleError::InvalidGlob {
+                    pattern: s.to_string(),
+                    source,
+                })?
+                .compile_matcher();
+            Ok(Self::Glob(matcher))
+        } else if prefix_match_if_plain {
+            Ok(Self::Prefix(s.to_ascii_lowercase()))
+        } else {
+            Ok(Self::Exact(s.to_string()))
+        }
+    }
+
+    fn matches(&self, val: &str) -> bool {
+        match self {
+            Self::Exact(exact) => val == exact || val.starts_with(&format!("{exact}/")),
+            Self::Prefix(prefix) => val.to_ascii_lowercase().starts_with(prefix),
+            Self::Glob(matcher) => matcher.is_match(val),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CompiledRule {
     name: String,
@@ -287,6 +379,9 @@ struct CompiledRule {
     hosts: Vec<HostPattern>,
     ports: Vec<PortRange>,
     protocols: Vec<RuleProtocol>,
+    uids: Vec<UidRange>,
+    cgroups: Vec<TextPattern>,
+    container_ids: Vec<TextPattern>,
     action: RuleAction,
 }
 
@@ -311,6 +406,23 @@ impl CompiledRule {
             .collect::<Result<Vec<_>, _>>()?;
 
         let ports = PortRange::parse_list(&cfg.target_ports)?;
+        let uids = UidRange::parse_list(&cfg.uids)?;
+        let cgroups = cfg
+            .cgroups
+            .iter()
+            .flat_map(|s| s.split(';'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| TextPattern::parse(s, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let container_ids = cfg
+            .container_ids
+            .iter()
+            .flat_map(|s| s.split(';'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| TextPattern::parse(s, true))
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             name: cfg.name.clone(),
@@ -319,6 +431,9 @@ impl CompiledRule {
             hosts,
             ports,
             protocols: cfg.protocols.clone(),
+            uids,
+            cgroups,
+            container_ids,
             action: cfg.action.clone(),
         })
     }
@@ -328,6 +443,27 @@ impl CompiledRule {
             return false;
         }
         if !self.protocols.is_empty() && !self.protocols.contains(&ctx.protocol) {
+            return false;
+        }
+        if !self.uids.is_empty()
+            && !ctx
+                .uid
+                .is_some_and(|u| self.uids.iter().any(|r| r.contains(u)))
+        {
+            return false;
+        }
+        if !self.cgroups.is_empty()
+            && !ctx
+                .cgroup_path
+                .is_some_and(|cg| self.cgroups.iter().any(|p| p.matches(cg)))
+        {
+            return false;
+        }
+        if !self.container_ids.is_empty()
+            && !ctx
+                .container_id
+                .is_some_and(|cid| self.container_ids.iter().any(|p| p.matches(cid)))
+        {
             return false;
         }
         if !self.apps.is_empty()
@@ -434,6 +570,9 @@ impl CompiledRuleSet {
             if !rule.apps.is_empty()
                 || !rule.ports.is_empty()
                 || !rule.protocols.is_empty()
+                || !rule.uids.is_empty()
+                || !rule.cgroups.is_empty()
+                || !rule.container_ids.is_empty()
                 || rule.hosts.is_empty()
             {
                 all_rules_offloaded = false;
@@ -565,6 +704,9 @@ type = "direct"
             dst_host: None,
             dst_port: 443,
             protocol: RuleProtocol::Udp,
+            uid: Some(1000),
+            cgroup_path: None,
+            container_id: None,
         });
         assert_eq!(m.rule_name, "UDP QUIC via Chain");
         assert_eq!(
@@ -582,6 +724,9 @@ type = "direct"
             dst_host: None,
             dst_port: 443,
             protocol: RuleProtocol::Tcp,
+            uid: Some(1000),
+            cgroup_path: None,
+            container_id: None,
         });
         assert_eq!(m.rule_name, "Curl HTTPS via SOCKS5");
 
@@ -593,8 +738,89 @@ type = "direct"
             dst_host: Some("api.example.com"),
             dst_port: 80,
             protocol: RuleProtocol::Tcp,
+            uid: Some(1000),
+            cgroup_path: None,
+            container_id: None,
         });
         assert_eq!(m.rule_name, "Example domain via SOCKS5");
+    }
+
+    #[test]
+    fn evaluates_uid_cgroup_and_container_rules() {
+        let profile = ProfileConfig::from_toml_str(
+            r#"
+name = "ContainerAndUid"
+
+[[proxies]]
+id = "s5"
+protocol = "socks5"
+address = "127.0.0.1"
+port = 1080
+
+[[rules]]
+name = "Docker Container Direct"
+container_ids = ["deadbeef1234"]
+action = { type = "direct" }
+
+[[rules]]
+name = "Podman Cgroup via Proxy"
+cgroups = ["*/libpod-*.scope"]
+action = { type = "proxy", proxy_id = "s5" }
+
+[[rules]]
+name = "UID Range Block"
+uids = ["2000-2500", "3000"]
+action = { type = "block" }
+
+[default_action]
+type = "direct"
+"#,
+        )
+        .unwrap();
+
+        let compiled = CompiledRuleSet::compile(&profile).unwrap();
+        // Kernel offload must stop at the first rule because it filters by container_id
+        assert_eq!(compiled.build_kernel_offload_plan().v4_cidrs.len(), 0);
+
+        let m1 = compiled.evaluate(&MatchContext {
+            app_name: "node",
+            exe_path: None,
+            dst_ip: "93.184.216.34".parse().unwrap(),
+            dst_host: None,
+            dst_port: 443,
+            protocol: RuleProtocol::Tcp,
+            uid: Some(0),
+            cgroup_path: Some("/system.slice/docker-deadbeef1234567890.scope"),
+            container_id: Some("deadbeef1234567890"),
+        });
+        assert_eq!(m1.rule_name, "Docker Container Direct");
+
+        let m2 = compiled.evaluate(&MatchContext {
+            app_name: "curl",
+            exe_path: None,
+            dst_ip: "93.184.216.34".parse().unwrap(),
+            dst_host: None,
+            dst_port: 443,
+            protocol: RuleProtocol::Tcp,
+            uid: Some(1000),
+            cgroup_path: Some("/user.slice/user-1000.slice/libpod-abcdef012345.scope"),
+            container_id: Some("abcdef012345"),
+        });
+        assert_eq!(m2.rule_name, "Podman Cgroup via Proxy");
+
+        let m3 = compiled.evaluate(&MatchContext {
+            app_name: "wget",
+            exe_path: None,
+            dst_ip: "93.184.216.34".parse().unwrap(),
+            dst_host: None,
+            dst_port: 80,
+            protocol: RuleProtocol::Tcp,
+            uid: Some(2042),
+            cgroup_path: None,
+            container_id: None,
+        });
+        assert_eq!(m3.rule_name, "UID Range Block");
+        assert_eq!(m3.action, RuleAction::Block);
     }
 
     #[test]

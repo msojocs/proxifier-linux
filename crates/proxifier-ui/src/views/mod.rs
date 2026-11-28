@@ -249,6 +249,9 @@ impl ProxifierApp {
                     target_hosts: Vec::new(),
                     target_ports: Vec::new(),
                     protocols: Vec::new(),
+                    uids: Vec::new(),
+                    cgroups: Vec::new(),
+                    container_ids: Vec::new(),
                     action,
                 },
             );
@@ -289,6 +292,12 @@ impl ProxifierApp {
             .status
             .as_ref()
             .map(|s| s.enabled)
+            .unwrap_or(false);
+        let leak_prevention = self
+            .state
+            .status
+            .as_ref()
+            .map(|s| s.leak_prevention)
             .unwrap_or(false);
         let profile_name = self
             .state
@@ -337,6 +346,23 @@ impl ProxifierApp {
                                     flag.store(next, Ordering::Relaxed);
                                 }
                                 this.bridge.send(UiCommand::SetEnabled(next));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("leak-prevention-switch")
+                            .checked(leak_prevention)
+                            .label(if leak_prevention {
+                                "Kill-Switch ON"
+                            } else {
+                                "Fail-Open"
+                            })
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let next = *checked;
+                                if let Some(ref mut st) = this.state.status {
+                                    st.leak_prevention = next;
+                                }
+                                this.bridge.send(UiCommand::SetLeakPrevention(next));
                                 cx.notify();
                             })),
                     ),

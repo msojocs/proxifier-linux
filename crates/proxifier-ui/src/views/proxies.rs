@@ -91,6 +91,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 port,
                                 auth: None,
                                 label: None,
+                                interface: None,
                             };
                             this.save_profile_mutation(|p| p.proxies.push(cfg));
                             this.new_proxy_id.update(cx, |s, cx| s.set_value("", window, cx));

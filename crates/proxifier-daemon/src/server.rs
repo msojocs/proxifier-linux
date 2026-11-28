@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use proxifier_common::PROXIFIER_SO_MARK;
 use proxifier_core::config::{ProfileConfig, RuleAction, RuleProtocol};
 use proxifier_core::proxy::{
-    connect_tcp_with_mark, decode_ebpf_addr, dial_via_proxy, TargetAddr,
+    connect_tcp_with_options, decode_ebpf_addr, dial_via_proxy_with_interface, TargetAddr,
 };
 use proxifier_core::rules::MatchContext;
 use proxifier_core::sniff::peek_stream_hostname;
@@ -138,6 +138,9 @@ async fn handle_connection(
         dst_host: dst_host_owned.as_deref(),
         dst_port: orig_dst.port(),
         protocol: RuleProtocol::Tcp,
+        uid: Some(meta.uid),
+        cgroup_path: proc_info.cgroup_path.as_deref(),
+        container_id: proc_info.container_id.as_deref(),
     });
 
     let connect_timeout = Duration::from_secs(rt.profile.daemon.connect_timeout_secs);
@@ -182,6 +185,7 @@ async fn handle_connection(
     }
 
     // Dial upstream according to rule action.
+    let default_iface = rt.profile.daemon.outbound_interface.as_deref();
     let dial_res: Result<(TcpStream, String)> = match &rule_match.action {
         RuleAction::Direct => {
             // If target was a Fake-IP but rule chose Direct, resolve real IP via local DNS.
@@ -198,8 +202,13 @@ async fn handle_connection(
             } else {
                 orig_dst
             };
-            let s = connect_tcp_with_mark(direct_addr, Some(PROXIFIER_SO_MARK), connect_timeout)
-                .await?;
+            let s = connect_tcp_with_options(
+                direct_addr,
+                Some(PROXIFIER_SO_MARK),
+                default_iface,
+                connect_timeout,
+            )
+            .await?;
             Ok((s, "Direct".to_string()))
         }
         RuleAction::Proxy { proxy_id } => {
@@ -207,11 +216,18 @@ async fn handle_connection(
                 .profile
                 .find_proxy(proxy_id)
                 .with_context(|| format!("proxy '{proxy_id}' not found in active profile"))?;
-            let s = dial_via_proxy(proxy_cfg, &proxy_target, connect_timeout).await?;
+            let s = dial_via_proxy_with_interface(
+                proxy_cfg,
+                &proxy_target,
+                default_iface,
+                connect_timeout,
+            )
+            .await?;
             Ok((s, proxy_cfg.id.clone()))
         }
         RuleAction::Chain { chain_id } => {
-            let direct_fallback = (!is_fake_ip).then_some(orig_dst);
+            let direct_fallback =
+                (!is_fake_ip && !rt.profile.daemon.leak_prevention).then_some(orig_dst);
             let outcome = rt
                 .chains
                 .dial_chain(chain_id, &proxy_target, direct_fallback)

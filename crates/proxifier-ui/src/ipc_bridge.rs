@@ -17,6 +17,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 pub enum UiCommand {
     RefreshAll,
     SetEnabled(bool),
+    SetLeakPrevention(bool),
     ReloadProfile,
     SaveProfile {
         profile: Box<ProfileConfig>,
@@ -285,6 +286,26 @@ async fn execute_command(
                 _ => {}
             }
         }
+        UiCommand::SetLeakPrevention(enabled) => {
+            match client
+                .request(&IpcRequest::SetLeakPrevention { enabled })
+                .await
+            {
+                Ok(IpcResponse::Ack { message }) => {
+                    let _ = tx.send(BridgeUpdate::Ack(message));
+                    if let Ok(snap) = fetch_full_snapshot(&socket_path).await {
+                        let _ = tx.send(snap);
+                    }
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    let _ = tx.send(BridgeUpdate::Error(message));
+                }
+                Err(e) => {
+                    let _ = tx.send(BridgeUpdate::Error(e.to_string()));
+                }
+                _ => {}
+            }
+        }
         UiCommand::ReloadProfile => match client.request(&IpcRequest::ReloadProfile).await {
             Ok(IpcResponse::Ack { message }) => {
                 let _ = tx.send(BridgeUpdate::Ack(message));
@@ -359,6 +380,9 @@ async fn execute_command(
                     dst_host,
                     dst_port,
                     protocol,
+                    uid: None,
+                    cgroup_path: None,
+                    container_id: None,
                 })
                 .await
             {

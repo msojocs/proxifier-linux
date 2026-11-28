@@ -60,6 +60,10 @@ pub struct DaemonStatus {
     pub profile_name: String,
     pub config_path: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub leak_prevention: bool,
+    #[serde(default)]
+    pub outbound_interface: Option<String>,
     pub ebpf_attached: bool,
     pub dns_enabled: bool,
     pub dns_mode: DnsMode,
@@ -100,6 +104,9 @@ pub enum IpcRequest {
     SetEnabled {
         enabled: bool,
     },
+    SetLeakPrevention {
+        enabled: bool,
+    },
     ReloadProfile,
     SwitchProfile {
         path: String,
@@ -118,6 +125,12 @@ pub enum IpcRequest {
         dst_host: Option<String>,
         dst_port: u16,
         protocol: RuleProtocol,
+        #[serde(default)]
+        uid: Option<u32>,
+        #[serde(default)]
+        cgroup_path: Option<String>,
+        #[serde(default)]
+        container_id: Option<String>,
     },
     ListConnections,
     KillConnection {
@@ -294,6 +307,9 @@ mod tests {
             dst_host: Some("example.com".into()),
             dst_port: 443,
             protocol: RuleProtocol::Tcp,
+            uid: Some(1000),
+            cgroup_path: None,
+            container_id: None,
         };
         write_frame(&mut client, &req).await.unwrap();
         let decoded: IpcRequest = read_frame(&mut server).await.unwrap();

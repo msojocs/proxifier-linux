@@ -278,6 +278,7 @@ mod tests {
             port: addr.port(),
             auth: None,
             label: None,
+            interface: None,
         };
 
         let res = check_proxy(&proxy, &ProxyCheckOptions::default()).await;

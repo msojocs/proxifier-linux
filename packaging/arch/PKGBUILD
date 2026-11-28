@@ -1,0 +1,34 @@
+# Maintainer: msojocs <msojocs@github.com>
+pkgname=proxifier-linux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Linux eBPF transparent proxy client and traffic controller (Rust + gpui-kit + Aya)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/msojocs/proxifier-linux"
+license=('MIT' 'Apache-2.0')
+depends=('vulkan-icd-loader' 'libxkbcommon' 'fontconfig' 'polkit')
+makedepends=('cargo' 'bpf-linker')
+backup=('etc/proxifier/config.toml')
+install=proxifier-linux.install
+source=("$pkgname-$pkgver.tar.gz::https://github.com/msojocs/proxifier-linux/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo xtask build --release
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 target/release/proxifierd "$pkgdir/usr/bin/proxifierd"
+  install -Dm755 target/release/proxifier-cli "$pkgdir/usr/bin/proxifier-cli"
+  install -Dm755 target/release/proxifier-run "$pkgdir/usr/bin/proxifier-run"
+  install -Dm755 target/release/proxifier-ui "$pkgdir/usr/bin/proxifier-ui"
+  install -Dm644 target/bpfel-unknown-none/release/proxifier-ebpf "$pkgdir/usr/lib/proxifier/proxifier-ebpf"
+  install -Dm640 config.example.toml "$pkgdir/etc/proxifier/config.toml"
+  install -Dm644 packaging/systemd/proxifierd.service "$pkgdir/usr/lib/systemd/system/proxifierd.service"
+  install -Dm644 packaging/systemd/proxifier-sysusers.conf "$pkgdir/usr/lib/sysusers.d/proxifier.conf"
+  install -Dm644 packaging/systemd/proxifier-tmpfiles.conf "$pkgdir/usr/lib/tmpfiles.d/proxifier.conf"
+  install -Dm644 packaging/polkit/org.proxifier.linux.policy "$pkgdir/usr/share/polkit-1/actions/org.proxifier.linux.policy"
+  install -Dm644 packaging/desktop/proxifier-ui.desktop "$pkgdir/usr/share/applications/proxifier-ui.desktop"
+}

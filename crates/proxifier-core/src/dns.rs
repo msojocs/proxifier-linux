@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::config::{DnsConfig, DnsMode};
-use crate::proxy::bind_udp_with_mark;
+use crate::proxy::bind_udp_with_options;
 
 pub const DNS_TYPE_A: u16 = 1;
 pub const DNS_TYPE_CNAME: u16 = 5;
@@ -331,6 +331,8 @@ impl FakeIpState {
 /// with IP->Domain reverse caching, exclusion lists, and automatic mode detection.
 pub struct DnsEngine {
     config: DnsConfig,
+    outbound_interface: Option<String>,
+    leak_prevention: AtomicBool,
     v4_net: Ipv4Net,
     v6_net: Ipv6Net,
     exclusions: Vec<GlobMatcher>,
@@ -344,6 +346,14 @@ pub struct DnsEngine {
 
 impl DnsEngine {
     pub fn new(config: DnsConfig) -> Result<Self, DnsError> {
+        Self::new_with_options(config, None, false)
+    }
+
+    pub fn new_with_options(
+        config: DnsConfig,
+        outbound_interface: Option<String>,
+        leak_prevention: bool,
+    ) -> Result<Self, DnsError> {
         let v4_net: Ipv4Net = config
             .fake_ip_v4_cidr
             .parse()
@@ -381,6 +391,8 @@ impl DnsEngine {
 
         Ok(Self {
             config,
+            outbound_interface,
+            leak_prevention: AtomicBool::new(leak_prevention),
             v4_net,
             v6_net,
             exclusions,
@@ -391,12 +403,20 @@ impl DnsEngine {
         })
     }
 
+    pub fn set_leak_prevention(&self, enabled: bool) {
+        self.leak_prevention.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn mode(&self) -> DnsMode {
         self.config.mode
     }
 
-    /// Returns the effective resolution strategy currently active (resolving `Auto`).
+    /// Returns the effective resolution strategy currently active (resolving `Auto`
+    /// and enforcing Fake-IP when `leak_prevention` is active).
     pub fn effective_proxy_dns(&self) -> bool {
+        if self.leak_prevention.load(Ordering::Relaxed) {
+            return true;
+        }
         match self.config.mode {
             DnsMode::Proxy => true,
             DnsMode::Local => false,
@@ -530,7 +550,11 @@ impl DnsEngine {
                 SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
                 SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
             };
-            let Ok(sock) = bind_udp_with_mark(bind_addr, Some(PROXIFIER_SO_MARK)) else {
+            let Ok(sock) = bind_udp_with_options(
+                bind_addr,
+                Some(PROXIFIER_SO_MARK),
+                self.outbound_interface.as_deref(),
+            ) else {
                 continue;
             };
             if sock.send_to(query, upstream).await.is_err() {

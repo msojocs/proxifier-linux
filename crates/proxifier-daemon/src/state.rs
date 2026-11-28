@@ -50,7 +50,14 @@ impl ActiveRuntime {
     pub fn build(config_path: PathBuf, profile: ProfileConfig) -> Result<Self> {
         let rules = CompiledRuleSet::compile(&profile).context("failed to compile rules")?;
         let chains = Arc::new(ChainManager::from_profile(&profile));
-        let dns = Arc::new(DnsEngine::new(profile.dns.clone()).context("failed to init DNS")?);
+        let dns = Arc::new(
+            DnsEngine::new_with_options(
+                profile.dns.clone(),
+                profile.daemon.outbound_interface.clone(),
+                profile.daemon.leak_prevention,
+            )
+            .context("failed to init DNS")?,
+        );
         let recheck_task = Arc::clone(&chains).spawn_recheck_loop();
         Arc::clone(&dns).spawn_auto_mode_probe();
 
@@ -384,6 +391,13 @@ impl DaemonContext {
         Ok(())
     }
 
+    pub fn set_leak_prevention(&self, enabled: bool) -> Result<()> {
+        let mut profile = self.active.load().profile.clone();
+        profile.daemon.leak_prevention = enabled;
+        self.apply_profile(profile, false)?;
+        Ok(())
+    }
+
     /// Hot-reloads the current profile file (or switches to `new_path`) atomically
     /// without interrupting active connections, syncing eBPF maps in place.
     pub fn reload_profile(&self, new_path: Option<PathBuf>) -> Result<String> {
@@ -415,6 +429,8 @@ impl DaemonContext {
             profile_name: rt.profile.name.clone(),
             config_path: rt.config_path.display().to_string(),
             enabled: self.enabled.load(Ordering::Relaxed),
+            leak_prevention: rt.profile.daemon.leak_prevention,
+            outbound_interface: rt.profile.daemon.outbound_interface.clone(),
             ebpf_attached: self.ebpf.is_some(),
             dns_enabled: rt.profile.dns.enabled,
             dns_mode: rt.dns.mode(),

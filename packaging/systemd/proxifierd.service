@@ -1,0 +1,33 @@
+[Unit]
+Description=Proxifier for Linux Kernel eBPF Transparent Proxy Daemon
+Documentation=https://github.com/msojocs/proxifier-linux
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/proxifierd --config /etc/proxifier/config.toml --ebpf-path /usr/lib/proxifier/proxifier-ebpf --ipc-socket /run/proxifier/daemon.sock
+ExecReload=/usr/bin/proxifier-cli --socket /run/proxifier/daemon.sock reload
+Restart=on-failure
+RestartSec=3s
+
+# Privilege Separation: dedicated unprivileged user with minimal Linux Capabilities
+User=proxifier
+Group=proxifier
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# Filesystem & kernel sandboxing
+ProtectSystem=strict
+ReadWritePaths=/run/proxifier /var/lib/proxifier /var/log/proxifier /etc/proxifier
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

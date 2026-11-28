@@ -4,6 +4,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::RuleProtocol;
+use proxifier_core::credentials::CredentialStore;
+use proxifier_core::ppx::import_ppx_file;
 use proxifier_ipc::{DaemonEvent, IpcClient, IpcRequest, IpcResponse};
 
 #[derive(Debug, Parser)]
@@ -40,6 +42,29 @@ impl From<ProtoArg> for RuleProtocol {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToggleArg {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+enum CredAction {
+    /// Store a proxy credential reference in the 0600-protected keystore
+    Set {
+        /// Credential reference ID (referenced by `auth.credential_ref`)
+        cred_ref: String,
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        password: String,
+    },
+    /// Delete a stored credential reference
+    Delete { cred_ref: String },
+    /// List stored credential reference IDs
+    List,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show daemon status, active profile, and eBPF/DNS state
@@ -48,12 +73,36 @@ enum Commands {
     Enable,
     /// Pause kernel traffic interception (pass-through)
     Disable,
+    /// Toggle strict DNS/IP Leak Prevention (Kill-Switch / Fail-Close mode)
+    KillSwitch {
+        #[arg(value_enum)]
+        state: ToggleArg,
+    },
     /// Hot-reload the currently active TOML profile without restarting proxifierd
     Reload,
     /// Hot-switch to another TOML profile file
     Switch {
         /// Path to target TOML profile file
         path: String,
+    },
+    /// Import a Proxifier 3/4 .ppx (XML) profile to TOML and/or apply it to proxifierd
+    ImportPpx {
+        /// Path to source .ppx XML file
+        input: PathBuf,
+        /// Optional output TOML path (prints to stdout if omitted and --apply is not set)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Immediately apply the imported profile to running proxifierd
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Manage encrypted/0600-protected proxy credential references
+    Cred {
+        /// Optional override path for the credential store file
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        action: CredAction,
     },
     /// List configured proxy servers and current health status
     Proxies,
@@ -92,6 +141,15 @@ enum Commands {
         port: u16,
         #[arg(long, value_enum, default_value_t = ProtoArg::Tcp)]
         proto: ProtoArg,
+        /// Optional Linux UID to simulate
+        #[arg(long)]
+        uid: Option<u32>,
+        /// Optional cgroup v2 path to simulate
+        #[arg(long)]
+        cgroup: Option<String>,
+        /// Optional container ID to simulate
+        #[arg(long)]
+        container_id: Option<String>,
     },
     /// List tracked active and recent connections
     Connections,
@@ -106,6 +164,87 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Local commands that do not require a running daemon.
+    if let Commands::Cred { store, action } = cli.command {
+        let cs = match store {
+            Some(p) => CredentialStore::new(p, false),
+            None => CredentialStore::default_system_or_user(),
+        };
+        match action {
+            CredAction::Set {
+                cred_ref,
+                username,
+                password,
+            } => {
+                cs.set(&cred_ref, username, password)?;
+                println!(
+                    "Stored credential '{cred_ref}' in {} (mode 0600)",
+                    cs.file_path().display()
+                );
+            }
+            CredAction::Delete { cred_ref } => {
+                if cs.delete(&cred_ref)? {
+                    println!("Deleted credential '{cred_ref}'");
+                } else {
+                    println!("Credential '{cred_ref}' not found");
+                }
+            }
+            CredAction::List => {
+                let refs = cs.list_refs()?;
+                if refs.is_empty() {
+                    println!("No credentials stored in {}", cs.file_path().display());
+                } else {
+                    for r in refs {
+                        println!("{r}");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Commands::ImportPpx {
+        input,
+        output,
+        apply,
+    } = cli.command
+    {
+        let report = import_ppx_file(&input)
+            .with_context(|| format!("failed to import .ppx file {}", input.display()))?;
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+        let toml_out = toml::to_string_pretty(&report.profile)?;
+        if let Some(ref out_path) = output {
+            std::fs::write(out_path, &toml_out)
+                .with_context(|| format!("failed to write TOML to {}", out_path.display()))?;
+            println!("Converted {} -> {}", input.display(), out_path.display());
+        } else if !apply {
+            println!("{toml_out}");
+        }
+        if apply {
+            let mut client = IpcClient::connect(&cli.socket).await.with_context(|| {
+                format!(
+                    "failed to connect to proxifierd IPC socket at {}",
+                    cli.socket.display()
+                )
+            })?;
+            let resp = client
+                .request(&IpcRequest::SaveProfile {
+                    profile: Box::new(report.profile),
+                    persist: false,
+                })
+                .await?;
+            match resp {
+                IpcResponse::Ack { message } => println!("{message}"),
+                IpcResponse::Error { message } => bail!("daemon error: {message}"),
+                other => println!("{other:?}"),
+            }
+        }
+        return Ok(());
+    }
+
     let mut client = IpcClient::connect(&cli.socket).await.with_context(|| {
         format!(
             "failed to connect to proxifierd IPC socket at {}",
@@ -136,8 +275,12 @@ async fn main() -> Result<()> {
         Commands::Status => IpcRequest::GetStatus,
         Commands::Enable => IpcRequest::SetEnabled { enabled: true },
         Commands::Disable => IpcRequest::SetEnabled { enabled: false },
+        Commands::KillSwitch { state } => IpcRequest::SetLeakPrevention {
+            enabled: matches!(state, ToggleArg::On),
+        },
         Commands::Reload => IpcRequest::ReloadProfile,
         Commands::Switch { path } => IpcRequest::SwitchProfile { path },
+        Commands::ImportPpx { .. } | Commands::Cred { .. } => unreachable!(),
         Commands::Proxies => IpcRequest::ListProxies,
         Commands::Chains => IpcRequest::ListChains,
         Commands::Rules => IpcRequest::ListRules,
@@ -163,6 +306,9 @@ async fn main() -> Result<()> {
             host,
             port,
             proto,
+            uid,
+            cgroup,
+            container_id,
         } => IpcRequest::SimulateRule {
             app,
             exe_path,
@@ -170,6 +316,9 @@ async fn main() -> Result<()> {
             dst_host: host,
             dst_port: port,
             protocol: proto.into(),
+            uid,
+            cgroup_path: cgroup,
+            container_id,
         },
         Commands::Connections => IpcRequest::ListConnections,
         Commands::Kill { conn_id } => IpcRequest::KillConnection { conn_id },
@@ -190,6 +339,17 @@ async fn main() -> Result<()> {
             println!("proxifierd v{}", s.version);
             println!("  Profile:       {} ({})", s.profile_name, s.config_path);
             println!("  Interception:  {}", if s.enabled { "ENABLED" } else { "PAUSED" });
+            println!(
+                "  Kill-Switch:   {}",
+                if s.leak_prevention {
+                    "ON (Fail-Close / Leak Prevention)"
+                } else {
+                    "OFF (Fail-Open)"
+                }
+            );
+            if let Some(ref iface) = s.outbound_interface {
+                println!("  Outbound NIC:  {iface}");
+            }
             println!("  eBPF Attached: {}", s.ebpf_attached);
             println!(
                 "  DNS Engine:    enabled={}, mode={:?}, proxy_dns_active={}",

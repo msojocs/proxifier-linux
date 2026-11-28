@@ -150,7 +150,7 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     let Some(cfg) = load_config() else {
         return Ok(1);
     };
-    if cfg.enabled == 0 {
+    if cfg.enabled == 0 && cfg.leak_prevention == 0 {
         return Ok(1);
     }
 
@@ -250,12 +250,18 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     let ip_bytes = orig_ip_be.to_ne_bytes();
     orig_ip[0..4].copy_from_slice(&ip_bytes);
 
-    let mut action = FastAction::from_u8(cfg.default_fast_action);
-    let lpm_key = LpmKey::new(32, ip_bytes);
-    if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
-        action = FastAction::from_u8(*a);
-    } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
-        action = FastAction::from_u8(*a);
+    let mut action = if cfg.enabled == 0 && cfg.leak_prevention != 0 {
+        FastAction::Block
+    } else {
+        FastAction::from_u8(cfg.default_fast_action)
+    };
+    if cfg.enabled != 0 {
+        let lpm_key = LpmKey::new(32, ip_bytes);
+        if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
+            action = FastAction::from_u8(*a);
+        } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
+            action = FastAction::from_u8(*a);
+        }
     }
 
     match action {
@@ -326,7 +332,7 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
                 cfg.proxy_port_v4
             };
             if redirect_port == 0 || cookie == 0 {
-                return Ok(1);
+                return Ok(if cfg.leak_prevention != 0 { 0 } else { 1 });
             }
 
             let meta = ConnMeta {
@@ -371,7 +377,7 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     let Some(cfg) = load_config() else {
         return Ok(1);
     };
-    if cfg.enabled == 0 {
+    if cfg.enabled == 0 && cfg.leak_prevention == 0 {
         return Ok(1);
     }
 
@@ -481,20 +487,26 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
     let comm = current_comm();
 
-    let mut action = FastAction::from_u8(cfg.default_fast_action);
-    if v4_mapped {
-        let lpm_key = LpmKey::new(32, ip6[3].to_ne_bytes());
-        if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
-            action = FastAction::from_u8(*a);
-        } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
-            action = FastAction::from_u8(*a);
-        }
+    let mut action = if cfg.enabled == 0 && cfg.leak_prevention != 0 {
+        FastAction::Block
     } else {
-        let lpm_key = LpmKey::new(128, orig_ip_bytes);
-        if let Some(a) = FAST_CIDR_V6.get(&lpm_key) {
-            action = FastAction::from_u8(*a);
-        } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
-            action = FastAction::from_u8(*a);
+        FastAction::from_u8(cfg.default_fast_action)
+    };
+    if cfg.enabled != 0 {
+        if v4_mapped {
+            let lpm_key = LpmKey::new(32, ip6[3].to_ne_bytes());
+            if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
+                action = FastAction::from_u8(*a);
+            } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
+                action = FastAction::from_u8(*a);
+            }
+        } else {
+            let lpm_key = LpmKey::new(128, orig_ip_bytes);
+            if let Some(a) = FAST_CIDR_V6.get(&lpm_key) {
+                action = FastAction::from_u8(*a);
+            } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
+                action = FastAction::from_u8(*a);
+            }
         }
     }
 
@@ -566,7 +578,7 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
                 cfg.proxy_port_v6
             };
             if redirect_port == 0 || cookie == 0 {
-                return Ok(1);
+                return Ok(if cfg.leak_prevention != 0 { 0 } else { 1 });
             }
 
             let meta = ConnMeta {
