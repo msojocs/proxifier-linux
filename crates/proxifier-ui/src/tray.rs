@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem};
@@ -15,6 +16,7 @@ use crate::ipc_bridge::{IpcBridgeHandle, UiCommand};
 pub struct TrayHandles {
     pub enabled: Arc<AtomicBool>,
     pub show_window_requested: Arc<AtomicBool>,
+    pending_activation_token: Arc<Mutex<Option<String>>>,
     lang_is_zh: Arc<AtomicBool>,
     refresh_tx: mpsc::Sender<()>,
 }
@@ -36,6 +38,22 @@ impl TrayHandles {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
         let _ = self.refresh_tx.send(());
+    }
+
+    pub fn request_show_window(&self, activation_token: Option<String>) {
+        if let Some(token) = activation_token
+            && let Ok(mut slot) = self.pending_activation_token.lock()
+        {
+            *slot = Some(token);
+        }
+        self.show_window_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_activation_token(&self) -> Option<String> {
+        self.pending_activation_token
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
 
@@ -75,8 +93,7 @@ impl Tray for ProxifierTray {
     /// Left-clicking the tray icon requests the GPUI window to restore and activate.
     fn activate(&mut self, _x: i32, _y: i32) {
         self.handles
-            .show_window_requested
-            .store(true, Ordering::SeqCst);
+            .request_show_window(ksni::current_xdg_activation_token());
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -87,8 +104,7 @@ impl Tray for ProxifierTray {
                 label: lang.t("显示主窗口", "Show Proxifier Window").into(),
                 activate: Box::new(|this: &mut Self| {
                     this.handles
-                        .show_window_requested
-                        .store(true, Ordering::SeqCst);
+                        .request_show_window(ksni::current_xdg_activation_token());
                 }),
                 ..Default::default()
             }
@@ -136,6 +152,7 @@ pub fn spawn_system_tray(bridge: IpcBridgeHandle, initial_lang: Lang) -> TrayHan
     let handles = TrayHandles {
         enabled: Arc::new(AtomicBool::new(true)),
         show_window_requested: Arc::new(AtomicBool::new(false)),
+        pending_activation_token: Arc::new(Mutex::new(None)),
         lang_is_zh: Arc::new(AtomicBool::new(initial_lang == Lang::Zh)),
         refresh_tx,
     };
@@ -144,6 +161,10 @@ pub fn spawn_system_tray(bridge: IpcBridgeHandle, initial_lang: Lang) -> TrayHan
     std::thread::Builder::new()
         .name("proxifier-tray".into())
         .spawn(move || {
+            // Give the main GPUI window a moment to map first so GNOME's
+            // `ubuntu-appindicators` resolves this PID to `proxifier-ui.desktop`
+            // instead of creating a fallback gear-icon AppInfo.
+            std::thread::sleep(Duration::from_millis(500));
             let tray = ProxifierTray {
                 bridge,
                 handles: handles_clone,

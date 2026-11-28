@@ -7,15 +7,14 @@ pub mod rules;
 pub mod settings;
 pub mod traffic;
 
-use std::sync::atomic::Ordering;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::select::{SearchableVec, SelectState};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IndexPath, Sizable, Theme, ThemeMode, TitleBar};
@@ -23,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     MouseMoveEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol};
@@ -35,6 +34,8 @@ use crate::state::{
     SimulationOutput, UiState, MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
 };
 use crate::tray::TrayHandles;
+
+pub type SharedUpdatesReceiver = Arc<Mutex<std_mpsc::Receiver<BridgeUpdate>>>;
 
 pub struct ProxifierApp {
     pub state: UiState,
@@ -78,6 +79,10 @@ pub struct ProxifierApp {
     pub new_rule_cgroups: Entity<InputState>,
     pub new_rule_containers: Entity<InputState>,
     pub new_rule_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub default_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub _default_action_subscription: Subscription,
+    pub rule_action_selects: Vec<Entity<SelectState<SearchableVec<SharedString>>>>,
+    pub rule_action_subscriptions: Vec<Subscription>,
     pub ppx_import_path: Entity<InputState>,
     pub running_apps_picker: Vec<String>,
     pub show_app_picker: bool,
@@ -104,7 +109,7 @@ impl ProxifierApp {
     pub fn new(
         socket_path: String,
         bridge: IpcBridgeHandle,
-        updates_rx: std_mpsc::Receiver<BridgeUpdate>,
+        updates_rx: SharedUpdatesReceiver,
         tray: Option<TrayHandles>,
         initial_lang: Lang,
         dark_mode: bool,
@@ -152,6 +157,29 @@ impl ProxifierApp {
                 vec![SharedString::from("Direct"), SharedString::from("Block")].into();
             SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
         });
+        let default_action_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> =
+                vec![SharedString::from("Direct"), SharedString::from("Block")].into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let default_action_subscription = cx.subscribe(
+            &default_action_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let selected = value.to_string();
+                let Some((_, action)) = this
+                    .available_rule_actions()
+                    .into_iter()
+                    .find(|(label, _)| label == &selected)
+                else {
+                    return;
+                };
+                this.save_profile_mutation(|profile| profile.default_action = action);
+                cx.notify();
+            },
+        );
         let ppx_import_path = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Path to Proxifier .ppx XML file...")
         });
@@ -165,44 +193,30 @@ impl ProxifierApp {
         let new_proxy_cred_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
 
-        // Intercept WM close (Alt+F4 / close button): minimize to tray when active,
-        // or stop interception & clean up local daemon before exiting when `--no-tray`.
+        // With a tray, close the native window so it also leaves the taskbar. The
+        // application-level restore task reopens it while the daemon keeps running.
         if tray.is_some() {
-            window.on_window_should_close(cx, |window, _cx| {
-                window.minimize_window();
-                false
-            });
+            window.on_window_should_close(cx, |_window, _cx| true);
         } else {
             let bridge_for_close = bridge.clone();
-            window.on_window_should_close(cx, move |_window, _cx| {
+            window.on_window_should_close(cx, move |_window, cx| {
                 bridge_for_close.shutdown_blocking(Duration::from_millis(1500));
+                cx.quit();
                 true
             });
         }
 
-        let window_handle = window.window_handle();
-        let show_req_flag = tray.as_ref().map(|t| t.show_window_requested.clone());
-
-        // Poll background IPC bridge updates, notification expirations, and tray restore signals
-        // at ~150ms on the GPUI executor so UI stays responsive with minimal CPU usage.
+        // Poll background IPC bridge updates and notification expirations at ~150ms
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
 
-                if let Some(ref flag) = show_req_flag
-                    && flag.swap(false, Ordering::SeqCst)
-                {
-                    let _ = window_handle.update(cx, |_, window, _| {
-                        window.activate_window();
-                    });
-                }
-
-                let mut batch = Vec::new();
-                while let Ok(msg) = updates_rx.try_recv() {
-                    batch.push(msg);
-                }
+                let batch = updates_rx
+                    .lock()
+                    .map(|rx| rx.try_iter().collect::<Vec<_>>())
+                    .unwrap_or_default();
 
                 let ok = this.update(cx, |app, cx| {
                     let mut changed = !batch.is_empty();
@@ -258,6 +272,10 @@ impl ProxifierApp {
             new_rule_cgroups,
             new_rule_containers,
             new_rule_action_select,
+            default_action_select,
+            _default_action_subscription: default_action_subscription,
+            rule_action_selects: Vec::new(),
+            rule_action_subscriptions: Vec::new(),
             ppx_import_path,
             running_apps_picker: Vec::new(),
             show_app_picker: false,
@@ -584,19 +602,12 @@ impl ProxifierApp {
         let title_bar = TitleBar::new().h(px(46.0)).on_close_window(cx.listener(
             |this, _, window, cx| {
                 if this.tray.is_some() {
-                    window.minimize_window();
-                    this.state.push_notification(
-                        NotificationKind::Info,
-                        this.lang.t(
-                            "已最小化到系统托盘，点击托盘图标可恢复窗口",
-                            "Minimized to system tray — click tray icon to restore",
-                        ),
-                    );
-                    cx.notify();
+                    window.remove_window();
                 } else {
                     this.bridge
                         .shutdown_blocking(Duration::from_millis(1500));
                     window.remove_window();
+                    cx.quit();
                 }
             },
         ));
@@ -1285,13 +1296,13 @@ impl ProxifierApp {
 }
 
 impl Render for ProxifierApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.lang;
         let active_page = match self.active_tab {
             NavTab::Connections => connections::render(self, cx).into_any_element(),
             NavTab::Traffic => traffic::render(self, cx).into_any_element(),
-            NavTab::Rules => rules::render(self, cx).into_any_element(),
+            NavTab::Rules => rules::render(self, window, cx).into_any_element(),
             NavTab::Proxies => proxies::render(self, cx).into_any_element(),
             NavTab::Dns => dns::render(self, cx).into_any_element(),
             NavTab::Logs => logs::render(self, cx).into_any_element(),

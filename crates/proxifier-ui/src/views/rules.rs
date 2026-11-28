@@ -1,12 +1,13 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, AppContext, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use proxifier_core::config::RuleAction;
 
@@ -23,16 +24,100 @@ pub const MIN_COL_WIDTHS: [f32; 8] = [30.0, 48.0, 80.0, 80.0, 100.0, 56.0, 80.0,
 const RESIZE_HANDLE_W: f32 = 6.0;
 const ROW_H_PAD: f32 = 24.0; // px_3 on left + right
 
-fn format_action(action: &RuleAction) -> String {
-    match action {
-        RuleAction::Direct => "Direct".into(),
-        RuleAction::Block => "Block".into(),
-        RuleAction::Proxy { proxy_id } => format!("Proxy: {proxy_id}"),
-        RuleAction::Chain { chain_id } => format!("Chain: {chain_id}"),
+fn sync_action_selects(
+    app: &mut ProxifierApp,
+    rules: &[proxifier_core::config::RuleConfig],
+    window: &mut Window,
+    cx: &mut Context<ProxifierApp>,
+) {
+    let available_actions = app.available_rule_actions();
+    let action_labels: Vec<SharedString> = available_actions
+        .iter()
+        .map(|(label, _)| SharedString::from(label.clone()))
+        .collect();
+
+    for (idx, rule) in rules.iter().enumerate() {
+        let selected_idx = available_actions
+            .iter()
+            .position(|(_, action)| action == &rule.action)
+            .unwrap_or(0);
+
+        if idx >= app.rule_action_selects.len() {
+            let items = SearchableVec::new(action_labels.clone());
+            let select = cx.new(|cx| {
+                SelectState::new(
+                    items,
+                    Some(IndexPath::default().row(selected_idx)),
+                    window,
+                    cx,
+                )
+            });
+            let subscription = cx.subscribe(
+                &select,
+                move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                    let SelectEvent::Confirm(Some(value)) = event else {
+                        return;
+                    };
+                    let selected = value.to_string();
+                    let Some((_, action)) = this
+                        .available_rule_actions()
+                        .into_iter()
+                        .find(|(label, _)| label == &selected)
+                    else {
+                        return;
+                    };
+                    this.save_profile_mutation(|profile| {
+                        if let Some(rule) = profile.rules.get_mut(idx) {
+                            rule.action = action;
+                        }
+                    });
+                    cx.notify();
+                },
+            );
+            app.rule_action_selects.push(select);
+            app.rule_action_subscriptions.push(subscription);
+        } else {
+            let select = app.rule_action_selects[idx].clone();
+            let selected_label = action_labels[selected_idx].clone();
+            select.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(action_labels.clone()), window, cx);
+                state.set_selected_value(&selected_label, window, cx);
+            });
+        }
     }
+
+    app.rule_action_selects.truncate(rules.len());
+    app.rule_action_subscriptions.truncate(rules.len());
 }
 
-pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
+fn sync_default_action_select(
+    app: &mut ProxifierApp,
+    default_action: &RuleAction,
+    window: &mut Window,
+    cx: &mut Context<ProxifierApp>,
+) {
+    let available_actions = app.available_rule_actions();
+    let action_labels: Vec<SharedString> = available_actions
+        .iter()
+        .map(|(label, _)| SharedString::from(label.clone()))
+        .collect();
+    let selected_idx = available_actions
+        .iter()
+        .position(|(_, action)| action == default_action)
+        .unwrap_or(0);
+    let selected_label = action_labels[selected_idx].clone();
+    let select = app.default_action_select.clone();
+    select.update(cx, |state, cx| {
+        state.set_items(SearchableVec::new(action_labels), window, cx);
+        state.set_selected_value(&selected_label, window, cx);
+    });
+}
+
+pub fn render(
+    app: &mut ProxifierApp,
+    window: &mut Window,
+    cx: &mut Context<ProxifierApp>,
+) -> impl IntoElement {
     let theme = cx.theme().clone();
     let lang = app.lang;
     let rules_snapshot = app
@@ -52,6 +137,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
     let resizing_col = app.rule_resizing_col.map(|(idx, _, _)| idx);
     let table_width: f32 = widths.iter().sum::<f32>() + RESIZE_HANDLE_W * 8.0 + ROW_H_PAD;
     let cell_w = |idx: usize| px(widths[idx] + RESIZE_HANDLE_W);
+
+    sync_action_selects(app, &rules_snapshot, window, cx);
+    sync_default_action_select(app, &default_action, window, cx);
 
     let headers: [&str; 8] = [
         "#",
@@ -160,16 +248,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
             } else {
                 rule.target_ports.join("; ")
             };
-            let action_tag = match &rule.action {
-                RuleAction::Direct => Tag::secondary().xsmall().child("Direct"),
-                RuleAction::Block => Tag::danger().xsmall().child("Block"),
-                RuleAction::Proxy { proxy_id } => {
-                    Tag::primary().xsmall().child(format!("Proxy: {proxy_id}"))
-                }
-                RuleAction::Chain { chain_id } => {
-                    Tag::info().xsmall().child(format!("Chain: {chain_id}"))
-                }
-            };
+            let action_select = app.rule_action_selects[idx].clone();
 
             h_flex()
                 .w_full()
@@ -249,7 +328,12 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .flex_shrink_0()
                         .pr_2()
                         .overflow_hidden()
-                        .child(action_tag),
+                        .child(
+                            Select::new(&action_select)
+                                .small()
+                                .w_full()
+                                .accessibility_label(lang.t("规则动作", "Rule action")),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -261,8 +345,10 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             Button::new(SharedString::from(format!("rule-edit-{idx}")))
                                 .cursor_pointer()
                                 .xsmall()
-                                .secondary()
-                                .label(lang.t("编辑", "Edit"))
+                                .ghost()
+                                .icon(Icon::new(IconName::Pencil))
+                                .tooltip(lang.t("编辑", "Edit"))
+                                .accessibility_label(lang.t("编辑规则", "Edit rule"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_rule_editor(Some(idx), window, cx);
                                 })),
@@ -306,7 +392,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .cursor_pointer()
                                 .xsmall()
                                 .danger()
-                                .label(lang.t("删", "Del"))
+                                .icon(Icon::new(IconName::Trash))
+                                .tooltip(lang.t("删除", "Delete"))
+                                .accessibility_label(lang.t("删除规则", "Delete rule"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_profile_mutation(|p| {
                                         if idx < p.rules.len() {
@@ -375,36 +463,14 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .flex_shrink_0()
                         .pr_2()
                         .overflow_hidden()
-                        .child(Tag::info().xsmall().child(format_action(&default_action))),
-                )
-                .child(
-                    div()
-                        .w(cell_w(7))
-                        .flex_shrink_0()
-                        .overflow_hidden()
                         .child(
-                            Button::new("default-action-cycle")
-                                .cursor_pointer()
-                                .xsmall()
-                                .outline()
-                                .label(lang.t("切换默认动作", "Cycle Action"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let avail = this.available_rule_actions();
-                                    if avail.is_empty() {
-                                        return;
-                                    }
-                                    this.save_profile_mutation(|p| {
-                                        let cur = avail
-                                            .iter()
-                                            .position(|(_, a)| a == &p.default_action)
-                                            .unwrap_or(0);
-                                        p.default_action =
-                                            avail[(cur + 1) % avail.len()].1.clone();
-                                    });
-                                    cx.notify();
-                                })),
+                            Select::new(&app.default_action_select)
+                                .small()
+                                .w_full()
+                                .accessibility_label(lang.t("默认规则动作", "Default rule action")),
                         ),
-                ),
+                )
+                .child(div().w(cell_w(7)).flex_shrink_0().overflow_hidden()),
         );
 
     v_flex()
