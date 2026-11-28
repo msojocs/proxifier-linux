@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux-x86_64:
+    name: Package Linux x86_64 (.tar.gz & .deb)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            dpkg-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libfontconfig-dev \
+            libvulkan1 \
+            pkg-config \
+            llvm
+
+      - name: Install Rust stable + nightly + rust-src
+        run: |
+          rustup toolchain install stable
+          rustup toolchain install nightly --component rust-src
+
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Tarball & Debian package
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          CLEAN_VER="${VERSION#v}"
+          VERSION="${CLEAN_VER}" ./packaging/scripts/build-tarball.sh
+          VERSION="${CLEAN_VER}" ./packaging/scripts/build-deb.sh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.deb
+          generate_release_notes: true

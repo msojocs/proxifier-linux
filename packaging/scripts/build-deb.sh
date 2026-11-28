@@ -21,7 +21,8 @@ mkdir -p \
   "${PKG_DIR}/usr/lib/sysusers.d" \
   "${PKG_DIR}/usr/lib/tmpfiles.d" \
   "${PKG_DIR}/usr/share/polkit-1/actions" \
-  "${PKG_DIR}/usr/share/applications"
+  "${PKG_DIR}/usr/share/applications" \
+  "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 target/release/proxifierd "${PKG_DIR}/usr/bin/proxifierd"
 install -m 0755 target/release/proxifier-cli "${PKG_DIR}/usr/bin/proxifier-cli"
@@ -34,6 +35,7 @@ install -m 0644 packaging/systemd/proxifier-sysusers.conf "${PKG_DIR}/usr/lib/sy
 install -m 0644 packaging/systemd/proxifier-tmpfiles.conf "${PKG_DIR}/usr/lib/tmpfiles.d/proxifier.conf"
 install -m 0644 packaging/polkit/org.proxifier.linux.policy "${PKG_DIR}/usr/share/polkit-1/actions/org.proxifier.linux.policy"
 install -m 0644 packaging/desktop/proxifier-ui.desktop "${PKG_DIR}/usr/share/applications/proxifier-ui.desktop"
+install -m 0644 packaging/desktop/proxifier-linux.svg "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps/proxifier-linux.svg"
 
 cat > "${PKG_DIR}/DEBIAN/control" <<EOF
 Package: proxifier-linux

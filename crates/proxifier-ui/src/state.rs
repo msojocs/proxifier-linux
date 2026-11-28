@@ -278,6 +278,32 @@ pub fn format_rate(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
 
+/// Scans `/proc` for unique running process names (up to `limit`) for the
+/// quick Application Picker in the Rules editor.
+pub fn scan_running_apps(limit: usize) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm_path = entry.path().join("comm");
+        if let Ok(comm) = std::fs::read_to_string(comm_path) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("kworker") && !trimmed.starts_with("ksoftirqd") {
+                names.insert(trimmed.to_string());
+            }
+        }
+    }
+    names.into_iter().take(limit).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

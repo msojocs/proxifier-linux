@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build eBPF + Workspace Tests & Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop & eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libfontconfig-dev \
+            libvulkan1 \
+            pkg-config \
+            llvm
+
+      - name: Install Rust stable and nightly (with rust-src)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install Rust nightly + rust-src for eBPF target
+        run: |
+          rustup toolchain install nightly --component rust-src
+
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build eBPF bytecode and userspace workspace
+        run: cargo xtask build
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Validate packaging & E2E shell scripts
+        run: bash -n packaging/scripts/build-tarball.sh packaging/scripts/build-deb.sh packaging/scripts/build-rpm.sh tests/netns_e2e.sh
+
+  netns-e2e:
+    name: Linux Network Namespace + eBPF Verifier E2E
+    runs-on: ubuntu-24.04
+    needs: check-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            iproute2 \
+            python3 \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libfontconfig-dev \
+            libvulkan1 \
+            pkg-config \
+            llvm
+
+      - name: Install Rust stable and nightly
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust nightly + rust-src
+        run: rustup toolchain install nightly --component rust-src
+
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build eBPF & daemon
+        run: cargo xtask build
+
+      - name: Run Network Namespace E2E suite (eBPF load + attach + traffic + Fail-Open)
+        run: sudo tests/netns_e2e.sh

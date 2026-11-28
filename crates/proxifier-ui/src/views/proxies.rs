@@ -7,7 +7,7 @@ use gpui_kit::{
     div, px, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
 };
 use proxifier_core::checker::ProxyCheckOptions;
-use proxifier_core::config::{ProxyProtocol, ProxyServerConfig};
+use proxifier_core::config::{ProxyAuthConfig, ProxyProtocol, ProxyServerConfig};
 
 use crate::ipc_bridge::UiCommand;
 use crate::views::ProxifierApp;
@@ -50,9 +50,11 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 .rounded_md()
                 .border_1()
                 .border_color(theme.border)
-                .child(div().w(px(140.0)).child(Input::new(&app.new_proxy_id).small()))
+                .child(div().w(px(120.0)).child(Input::new(&app.new_proxy_id).small()))
                 .child(div().flex_1().child(Input::new(&app.new_proxy_addr).small()))
-                .child(div().w(px(90.0)).child(Input::new(&app.new_proxy_port).small()))
+                .child(div().w(px(76.0)).child(Input::new(&app.new_proxy_port).small()))
+                .child(div().w(px(110.0)).child(Input::new(&app.new_proxy_iface).small()))
+                .child(div().w(px(130.0)).child(Input::new(&app.new_proxy_cred_ref).small()))
                 .child(
                     Button::new("new-proxy-proto")
                         .small()
@@ -78,25 +80,34 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .trim()
                                 .parse()
                                 .unwrap_or(1080);
+                            let iface_raw = this.new_proxy_iface.read(cx).value().trim().to_string();
+                            let cred_raw = this.new_proxy_cred_ref.read(cx).value().trim().to_string();
                             if id.is_empty() || addr.is_empty() || port == 0 {
                                 this.state.last_error =
                                     Some("Proxy ID, address, and valid port are required".into());
                                 cx.notify();
                                 return;
                             }
+                            let auth = (!cred_raw.is_empty()).then(|| ProxyAuthConfig {
+                                username: String::new(),
+                                password: String::new(),
+                                credential_ref: Some(cred_raw),
+                            });
                             let cfg = ProxyServerConfig {
                                 id,
                                 protocol: this.new_proxy_proto,
                                 address: addr,
                                 port,
-                                auth: None,
+                                auth,
                                 label: None,
-                                interface: None,
+                                interface: (!iface_raw.is_empty()).then_some(iface_raw),
                             };
                             this.save_profile_mutation(|p| p.proxies.push(cfg));
                             this.new_proxy_id.update(cx, |s, cx| s.set_value("", window, cx));
                             this.new_proxy_addr.update(cx, |s, cx| s.set_value("", window, cx));
                             this.new_proxy_port.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.new_proxy_iface.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.new_proxy_cred_ref.update(cx, |s, cx| s.set_value("", window, cx));
                             cx.notify();
                         })),
                 )
@@ -192,7 +203,18 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
-                                                        .child(format!("{}:{}", p.address, p.port)),
+                                                        .child({
+                                                            let mut meta = format!("{}:{}", p.address, p.port);
+                                                            if let Some(ref iface) = p.interface {
+                                                                meta.push_str(&format!(" | nic:{iface}"));
+                                                            }
+                                                            if let Some(ref auth) = p.auth
+                                                                && let Some(ref cref) = auth.credential_ref
+                                                            {
+                                                                meta.push_str(&format!(" | cred:{cref}"));
+                                                            }
+                                                            meta
+                                                        }),
                                                 ),
                                         )
                                         .child(

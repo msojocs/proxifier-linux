@@ -46,18 +46,28 @@ pub struct ProxifierApp {
     pub sim_app: Entity<InputState>,
     pub sim_host: Entity<InputState>,
     pub sim_port: Entity<InputState>,
+    pub sim_uid: Entity<InputState>,
+    pub sim_cgroup: Entity<InputState>,
     pub sim_proto: RuleProtocol,
 
     pub new_rule_name: Entity<InputState>,
     pub new_rule_apps: Entity<InputState>,
     pub new_rule_hosts: Entity<InputState>,
     pub new_rule_ports: Entity<InputState>,
+    pub new_rule_uids: Entity<InputState>,
+    pub new_rule_cgroups: Entity<InputState>,
+    pub new_rule_containers: Entity<InputState>,
     pub new_rule_action_idx: usize,
+    pub ppx_import_path: Entity<InputState>,
+    pub running_apps_picker: Vec<String>,
+    pub show_app_picker: bool,
 
     // Proxy editor inputs
     pub new_proxy_id: Entity<InputState>,
     pub new_proxy_addr: Entity<InputState>,
     pub new_proxy_port: Entity<InputState>,
+    pub new_proxy_iface: Entity<InputState>,
+    pub new_proxy_cred_ref: Entity<InputState>,
     pub new_proxy_proto: ProxyProtocol,
 
     // Logs filter
@@ -82,6 +92,8 @@ impl ProxifierApp {
         let sim_host =
             cx.new(|cx| InputState::new(window, cx).placeholder("host or IP (e.g. api.github.com)"));
         let sim_port = cx.new(|cx| InputState::new(window, cx).placeholder("port (443)"));
+        let sim_uid = cx.new(|cx| InputState::new(window, cx).placeholder("uid (opt)"));
+        let sim_cgroup = cx.new(|cx| InputState::new(window, cx).placeholder("cgroup path (opt)"));
 
         let new_rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Rule name"));
         let new_rule_apps =
@@ -90,11 +102,24 @@ impl ProxifierApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Hosts (e.g. *.github.com)"));
         let new_rule_ports =
             cx.new(|cx| InputState::new(window, cx).placeholder("Ports (e.g. 80; 443)"));
+        let new_rule_uids =
+            cx.new(|cx| InputState::new(window, cx).placeholder("UIDs (e.g. 1000; 2000-2500)"));
+        let new_rule_cgroups =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Cgroups (e.g. */docker-*.scope)"));
+        let new_rule_containers =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Container IDs (opt)"));
+        let ppx_import_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Path to Proxifier .ppx XML file...")
+        });
 
         let new_proxy_id = cx.new(|cx| InputState::new(window, cx).placeholder("Proxy ID"));
         let new_proxy_addr =
             cx.new(|cx| InputState::new(window, cx).placeholder("Address (127.0.0.1)"));
         let new_proxy_port = cx.new(|cx| InputState::new(window, cx).placeholder("Port (1080)"));
+        let new_proxy_iface =
+            cx.new(|cx| InputState::new(window, cx).placeholder("NIC (e.g. eth0, opt)"));
+        let new_proxy_cred_ref =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
 
         // Poll background IPC bridge updates at ~150ms on the GPUI executor so UI stays
         // responsive under high connection volume with minimal CPU usage.
@@ -136,15 +161,25 @@ impl ProxifierApp {
             sim_app,
             sim_host,
             sim_port,
+            sim_uid,
+            sim_cgroup,
             sim_proto: RuleProtocol::Tcp,
             new_rule_name,
             new_rule_apps,
             new_rule_hosts,
             new_rule_ports,
+            new_rule_uids,
+            new_rule_cgroups,
+            new_rule_containers,
             new_rule_action_idx: 0,
+            ppx_import_path,
+            running_apps_picker: Vec::new(),
+            show_app_picker: false,
             new_proxy_id,
             new_proxy_addr,
             new_proxy_port,
+            new_proxy_iface,
+            new_proxy_cred_ref,
             new_proxy_proto: ProxyProtocol::Socks5,
             log_level_filter: None,
         }

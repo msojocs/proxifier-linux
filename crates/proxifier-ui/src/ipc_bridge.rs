@@ -33,6 +33,8 @@ pub enum UiCommand {
         dst_host: Option<String>,
         dst_port: u16,
         protocol: RuleProtocol,
+        uid: Option<u32>,
+        cgroup_path: Option<String>,
     },
     KillConnection(u64),
     RefreshDnsCache,
@@ -367,6 +369,8 @@ async fn execute_command(
             dst_host,
             dst_port,
             protocol,
+            uid,
+            cgroup_path,
         } => {
             let summary = format!(
                 "{app} ({protocol:?}) -> {}:{dst_port}",
@@ -380,8 +384,8 @@ async fn execute_command(
                     dst_host,
                     dst_port,
                     protocol,
-                    uid: None,
-                    cgroup_path: None,
+                    uid,
+                    cgroup_path,
                     container_id: None,
                 })
                 .await
