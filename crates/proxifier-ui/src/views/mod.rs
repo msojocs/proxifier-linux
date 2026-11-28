@@ -128,8 +128,9 @@ pub struct ProxifierApp {
     pub new_proxy_id: Entity<InputState>,
     pub new_proxy_addr: Entity<InputState>,
     pub new_proxy_port: Entity<InputState>,
-    pub new_proxy_iface_select: Entity<SelectState<SearchableVec<SharedString>>>,
-    pub new_proxy_cred_ref: Entity<InputState>,
+    pub new_proxy_auth_enabled: bool,
+    pub new_proxy_username: Entity<InputState>,
+    pub new_proxy_password: Entity<InputState>,
     pub new_proxy_proto_select: Entity<SelectState<SearchableVec<SharedString>>>,
 
     // Proxy chain editor inputs
@@ -240,12 +241,13 @@ impl ProxifierApp {
         let new_proxy_addr =
             cx.new(|cx| InputState::new(window, cx).placeholder("Address (127.0.0.1)"));
         let new_proxy_port = cx.new(|cx| InputState::new(window, cx).placeholder("Port (1080)"));
-        let new_proxy_iface_select = cx.new(|cx| {
-            let (items, sel) = nic_select_options(initial_lang, None);
-            SelectState::new(items, Some(IndexPath::default().row(sel)), window, cx)
+        let new_proxy_username =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let new_proxy_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password")
+                .masked(true)
         });
-        let new_proxy_cred_ref =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
         let new_proxy_proto_select = cx.new(|cx| {
             let items: SearchableVec<SharedString> = vec![
                 SharedString::from("Socks5"),
@@ -384,8 +386,9 @@ impl ProxifierApp {
             new_proxy_id,
             new_proxy_addr,
             new_proxy_port,
-            new_proxy_iface_select,
-            new_proxy_cred_ref,
+            new_proxy_auth_enabled: false,
+            new_proxy_username,
+            new_proxy_password,
             new_proxy_proto_select,
             new_chain_id,
             new_chain_recheck_secs,
@@ -681,17 +684,15 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value(proxy.address, window, cx));
             self.new_proxy_port
                 .update(cx, |s, cx| s.set_value(proxy.port.to_string(), window, cx));
-            let (nic_items, nic_sel) = nic_select_options(self.lang, proxy.interface.as_deref());
-            self.new_proxy_iface_select.update(cx, |s, cx| {
-                s.set_items(nic_items, window, cx);
-                s.set_selected_index(Some(IndexPath::default().row(nic_sel)), window, cx);
-            });
-            let cred_ref = proxy
+            let (auth_enabled, username, password) = proxy
                 .auth
-                .and_then(|a| a.credential_ref)
-                .unwrap_or_default();
-            self.new_proxy_cred_ref
-                .update(cx, |s, cx| s.set_value(cred_ref, window, cx));
+                .map(|auth| (true, auth.username, auth.password))
+                .unwrap_or_else(|| (false, String::new(), String::new()));
+            self.new_proxy_auth_enabled = auth_enabled;
+            self.new_proxy_username
+                .update(cx, |s, cx| s.set_value(username, window, cx));
+            self.new_proxy_password
+                .update(cx, |s, cx| s.set_value(password, window, cx));
             let proto_idx = match proxy.protocol {
                 ProxyProtocol::Socks5 => 0,
                 ProxyProtocol::HttpConnect => 1,
@@ -708,12 +709,10 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
             self.new_proxy_port
                 .update(cx, |s, cx| s.set_value("1080", window, cx));
-            let (nic_items, nic_sel) = nic_select_options(self.lang, None);
-            self.new_proxy_iface_select.update(cx, |s, cx| {
-                s.set_items(nic_items, window, cx);
-                s.set_selected_index(Some(IndexPath::default().row(nic_sel)), window, cx);
-            });
-            self.new_proxy_cred_ref
+            self.new_proxy_auth_enabled = false;
+            self.new_proxy_username
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_proxy_password
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_proxy_proto_select.update(cx, |s, cx| {
                 s.set_selected_index(Some(IndexPath::default().row(0)), window, cx);

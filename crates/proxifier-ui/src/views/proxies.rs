@@ -177,18 +177,8 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                         .child({
                                                             let mut meta =
                                                                 format!("{}:{}", p.address, p.port);
-                                                            if let Some(ref iface) = p.interface {
-                                                                meta.push_str(&format!(
-                                                                    " | nic:{iface}"
-                                                                ));
-                                                            }
-                                                            if let Some(ref auth) = p.auth
-                                                                && let Some(ref cref) =
-                                                                    auth.credential_ref
-                                                            {
-                                                                meta.push_str(&format!(
-                                                                    " | cred:{cref}"
-                                                                ));
+                                                            if p.auth.is_some() {
+                                                                meta.push_str(" | auth");
                                                             }
                                                             meta
                                                         }),

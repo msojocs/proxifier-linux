@@ -1,4 +1,5 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::Select;
@@ -19,7 +20,7 @@ use proxifier_core::ppx::import_ppx_file;
 
 use crate::ipc_bridge::UiCommand;
 use crate::state::{scan_running_apps, ActiveModal, NotificationKind};
-use crate::views::{parse_nic_selection, ProxifierApp};
+use crate::views::ProxifierApp;
 
 fn split_semicolon(raw: &str) -> Vec<String> {
     raw.split([';', ','])
@@ -668,6 +669,7 @@ fn render_proxy_editor_body(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let lang = app.lang;
+    let auth_enabled = app.new_proxy_auth_enabled;
 
     v_flex()
         .gap_3()
@@ -724,12 +726,17 @@ fn render_proxy_editor_body(
                         .w(px(120.0))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(lang.t("出站网卡 (可选):", "Outbound NIC (opt):")),
+                        .child(lang.t("认证:", "Authentication:")),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Select::new(&app.new_proxy_iface_select).small()),
+                    Checkbox::new("modal-proxy-auth-enabled")
+                        .cursor_pointer()
+                        .checked(auth_enabled)
+                        .label(lang.t("使用账号密码", "Use username/password"))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.new_proxy_auth_enabled = *checked;
+                            cx.notify();
+                        })),
                 ),
         )
         .child(
@@ -741,12 +748,34 @@ fn render_proxy_editor_body(
                         .w(px(120.0))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(lang.t("凭据引用 (可选):", "Credential Ref (opt):")),
+                        .child(lang.t("账号:", "Username:")),
                 )
                 .child(
+                    div().flex_1().child(
+                        Input::new(&app.new_proxy_username)
+                            .small()
+                            .disabled(!auth_enabled),
+                    ),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
                     div()
-                        .flex_1()
-                        .child(Input::new(&app.new_proxy_cred_ref).small()),
+                        .w(px(120.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t("密码:", "Password:")),
+                )
+                .child(
+                    div().flex_1().child(
+                        Input::new(&app.new_proxy_password)
+                            .small()
+                            .mask_toggle()
+                            .disabled(!auth_enabled),
+                    ),
                 ),
         )
         .child(
@@ -785,11 +814,13 @@ fn render_proxy_editor_body(
                                 .trim()
                                 .parse()
                                 .unwrap_or(1080);
-                            let interface = parse_nic_selection(
-                                this.new_proxy_iface_select.read(cx).selected_value(),
-                            );
-                            let cred_raw =
-                                this.new_proxy_cred_ref.read(cx).value().trim().to_string();
+                            let username = this
+                                .new_proxy_username
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            let password = this.new_proxy_password.read(cx).value().to_string();
                             if id.is_empty() || addr.is_empty() || port == 0 {
                                 this.state.push_notification(
                                     NotificationKind::Error,
@@ -801,10 +832,23 @@ fn render_proxy_editor_body(
                                 cx.notify();
                                 return;
                             }
-                            let auth = (!cred_raw.is_empty()).then(|| ProxyAuthConfig {
-                                username: String::new(),
-                                password: String::new(),
-                                credential_ref: Some(cred_raw),
+                            if this.new_proxy_auth_enabled
+                                && (username.is_empty() || password.is_empty())
+                            {
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t(
+                                        "启用认证后，请输入账号和密码",
+                                        "Enter both username and password when authentication is enabled",
+                                    ),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            let auth = this.new_proxy_auth_enabled.then(|| ProxyAuthConfig {
+                                username,
+                                password,
+                                credential_ref: None,
                             });
                             let protocol = match this
                                 .new_proxy_proto_select
@@ -824,7 +868,7 @@ fn render_proxy_editor_body(
                                 port,
                                 auth,
                                 label: None,
-                                interface,
+                                interface: None,
                             };
                             this.save_profile_mutation(|p| {
                                 if let Some(idx) = edit_idx
