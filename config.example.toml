@@ -1,0 +1,49 @@
+name = "Default Phase 1 Profile"
+
+[daemon]
+listen_port_v4 = 10888
+listen_port_v6 = 10889
+cgroup_path = "/sys/fs/cgroup"
+track_direct_stats = true
+stats_report_interval_ms = 1000
+connect_timeout_secs = 10
+
+[[proxies]]
+id = "local-socks5"
+protocol = "socks5"
+address = "127.0.0.1"
+port = 1080
+label = "Local SOCKS5"
+
+# Optional authentication:
+# [proxies.auth]
+# username = "user"
+# password = "password"
+
+[[proxies]]
+id = "corp-http"
+protocol = "http_connect"
+address = "127.0.0.1"
+port = 8080
+label = "Corporate HTTP CONNECT"
+
+# Leading pure-CIDR Direct/Block rules are automatically offloaded to kernel eBPF LpmTrie!
+[[rules]]
+name = "Private LAN Direct"
+target_hosts = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+action = { type = "direct" }
+
+# Application-specific rules (matched by basename, full path, or glob wildcard)
+[[rules]]
+name = "Curl via Local SOCKS5"
+applications = ["curl", "/usr/bin/curl"]
+target_ports = ["80", "443"]
+action = { type = "proxy", proxy_id = "local-socks5" }
+
+[[rules]]
+name = "Block Example Telemetry"
+target_hosts = ["203.0.113.0/24"]
+action = { type = "block" }
+
+[default_action]
+type = "direct"

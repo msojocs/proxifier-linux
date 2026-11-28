@@ -1,0 +1,21 @@
+[package]
+name = "proxifier-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "proxifierd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+aya.workspace = true
+aya-log.workspace = true
+clap.workspace = true
+libc.workspace = true
+proxifier-common = { workspace = true, features = ["user"] }
+proxifier-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

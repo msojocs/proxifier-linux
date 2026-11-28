@@ -1,0 +1,9 @@
+/target
+/crates/proxifier-ebpf/target
+Cargo.lock
+*.swp
+*.swo
+.DS_Store
+.idea/
+.vscode/
+*.log
