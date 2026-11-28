@@ -14,7 +14,7 @@ use proxifier_core::config::{
 use proxifier_core::ppx::import_ppx_file;
 
 use crate::ipc_bridge::UiCommand;
-use crate::state::{scan_running_apps, ActiveModal};
+use crate::state::{scan_running_apps, ActiveModal, NotificationKind};
 use crate::views::ProxifierApp;
 
 fn split_semicolon(raw: &str) -> Vec<String> {
@@ -601,10 +601,12 @@ fn render_import_ppx_body(
                         .on_click(cx.listener(|this, _, _, cx| {
                             let path = this.ppx_import_path.read(cx).value().trim().to_string();
                             if path.is_empty() {
-                                this.state.last_error = Some(
-                                    this.lang
-                                        .t("请输入 .ppx 文件路径", "Please enter a .ppx file path")
-                                        .into(),
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t(
+                                        "请输入 .ppx 文件路径",
+                                        "Please enter a .ppx file path",
+                                    ),
                                 );
                                 cx.notify();
                                 return;
@@ -616,10 +618,13 @@ fn render_import_ppx_body(
                                     } else {
                                         format!(" ({} warnings)", report.warnings.len())
                                     };
-                                    this.state.toast = Some(format!(
-                                        "Imported '{}' from .ppx{warn_suffix}",
-                                        report.profile.name
-                                    ));
+                                    this.state.push_notification(
+                                        NotificationKind::Success,
+                                        format!(
+                                            "Imported '{}' from .ppx{warn_suffix}",
+                                            report.profile.name
+                                        ),
+                                    );
                                     this.state.profile = Some(report.profile.clone());
                                     this.bridge.send(UiCommand::SaveProfile {
                                         profile: Box::new(report.profile),
@@ -628,8 +633,10 @@ fn render_import_ppx_body(
                                     this.active_modal = None;
                                 }
                                 Err(err) => {
-                                    this.state.last_error =
-                                        Some(format!("PPX import failed: {err}"));
+                                    this.state.push_notification(
+                                        NotificationKind::Error,
+                                        format!("PPX import failed: {err}"),
+                                    );
                                 }
                             }
                             cx.notify();
@@ -769,13 +776,12 @@ fn render_proxy_editor_body(
                             let cred_raw =
                                 this.new_proxy_cred_ref.read(cx).value().trim().to_string();
                             if id.is_empty() || addr.is_empty() || port == 0 {
-                                this.state.last_error = Some(
-                                    this.lang
-                                        .t(
-                                            "请填写有效的代理 ID、地址和端口",
-                                            "Proxy ID, address, and valid port are required",
-                                        )
-                                        .into(),
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t(
+                                        "请填写有效的代理 ID、地址和端口",
+                                        "Proxy ID, address, and valid port are required",
+                                    ),
                                 );
                                 cx.notify();
                                 return;

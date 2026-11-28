@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use proxifier_core::chain::ProxyHealthSnapshot;
 use proxifier_core::checker::ProxyCheckResult;
@@ -67,12 +68,32 @@ pub struct SimulationOutput {
     pub action: RuleAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum NotificationKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub id: u64,
+    pub kind: NotificationKind,
+    pub message: String,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
 /// Complete client-side UI state synchronized from `proxifierd` over UDS IPC.
 pub struct UiState {
     pub connected: bool,
     pub socket_path: String,
     pub last_error: Option<String>,
     pub toast: Option<String>,
+    pub notifications: Vec<NotificationItem>,
+    next_notification_id: u64,
     pub status: Option<DaemonStatus>,
     pub profile: Option<ProfileConfig>,
     pub health: Vec<ProxyHealthSnapshot>,
@@ -92,6 +113,8 @@ impl UiState {
             socket_path,
             last_error: None,
             toast: None,
+            notifications: Vec::new(),
+            next_notification_id: 1,
             status: None,
             profile: None,
             health: Vec::new(),
@@ -103,6 +126,38 @@ impl UiState {
             checker_results: Vec::new(),
             simulation: None,
         }
+    }
+
+    pub fn push_notification(&mut self, kind: NotificationKind, message: impl Into<String>) {
+        let msg = message.into();
+        let duration = match kind {
+            NotificationKind::Error => Duration::from_secs(6),
+            _ => Duration::from_secs(4),
+        };
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.wrapping_add(1);
+        self.notifications.push(NotificationItem {
+            id,
+            kind,
+            message: msg,
+            created_at: Instant::now(),
+            duration,
+        });
+        if self.notifications.len() > 5 {
+            self.notifications.remove(0);
+        }
+    }
+
+    pub fn dismiss_notification(&mut self, id: u64) {
+        self.notifications.retain(|n| n.id != id);
+    }
+
+    /// Removes expired notifications and returns `true` if any were pruned.
+    pub fn prune_expired_notifications(&mut self) -> bool {
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|n| n.created_at.elapsed() < n.duration);
+        self.notifications.len() != before
     }
 
     pub fn apply_event(&mut self, ev: DaemonEvent) {
@@ -152,7 +207,9 @@ impl UiState {
                 self.traffic_samples.push_back(sample);
             }
             DaemonEvent::ProfileReloaded { profile_name } => {
-                self.toast = Some(format!("Profile reloaded: {profile_name}"));
+                let msg = format!("Profile reloaded: {profile_name}");
+                self.toast = Some(msg.clone());
+                self.push_notification(NotificationKind::Success, msg);
                 if let Some(ref mut st) = self.status {
                     st.profile_name = profile_name;
                 }

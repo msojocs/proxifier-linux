@@ -7,8 +7,8 @@ pub mod rules;
 pub mod settings;
 pub mod traffic;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -28,14 +28,15 @@ use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, ActiveModal, BottomDockTab, NavTab, SimulationOutput, UiState, MAX_UI_LOGS,
-    MAX_UI_TRAFFIC_SAMPLES,
+    format_rate, ActiveModal, BottomDockTab, NavTab, NotificationKind, SimulationOutput, UiState,
+    MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
 };
+use crate::tray::TrayHandles;
 
 pub struct ProxifierApp {
     pub state: UiState,
     pub bridge: IpcBridgeHandle,
-    pub tray_enabled: Option<Arc<AtomicBool>>,
+    pub tray: Option<TrayHandles>,
     pub active_tab: NavTab,
     pub active_modal: Option<ActiveModal>,
     pub lang: Lang,
@@ -90,7 +91,7 @@ impl ProxifierApp {
         socket_path: String,
         bridge: IpcBridgeHandle,
         updates_rx: std_mpsc::Receiver<BridgeUpdate>,
-        tray_enabled: Option<Arc<AtomicBool>>,
+        tray: Option<TrayHandles>,
         dark_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -144,25 +145,49 @@ impl ProxifierApp {
         let new_proxy_cred_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
 
-        // Poll background IPC bridge updates at ~150ms on the GPUI executor so UI stays
-        // responsive under high connection volume with minimal CPU usage.
+        // Intercept WM close (Alt+F4 / close button) to minimize to system tray when tray is active.
+        if tray.is_some() {
+            window.on_window_should_close(cx, |window, _cx| {
+                window.minimize_window();
+                false
+            });
+        }
+
+        let window_handle = window.window_handle();
+        let show_req_flag = tray.as_ref().map(|t| t.show_window_requested.clone());
+
+        // Poll background IPC bridge updates, notification expirations, and tray restore signals
+        // at ~150ms on the GPUI executor so UI stays responsive with minimal CPU usage.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
+
+                if let Some(ref flag) = show_req_flag
+                    && flag.swap(false, Ordering::SeqCst)
+                {
+                    let _ = window_handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+
                 let mut batch = Vec::new();
                 while let Ok(msg) = updates_rx.try_recv() {
                     batch.push(msg);
                 }
-                if batch.is_empty() {
-                    continue;
-                }
+
                 let ok = this.update(cx, |app, cx| {
+                    let mut changed = !batch.is_empty();
                     for msg in batch {
                         app.handle_bridge_update(msg);
                     }
-                    cx.notify();
+                    if app.state.prune_expired_notifications() {
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 });
                 if ok.is_err() {
                     break;
@@ -174,7 +199,7 @@ impl ProxifierApp {
         Self {
             state: UiState::new(socket_path),
             bridge,
-            tray_enabled,
+            tray,
             active_tab: NavTab::Connections,
             active_modal: None,
             lang: Lang::detect(),
@@ -216,8 +241,16 @@ impl ProxifierApp {
     fn handle_bridge_update(&mut self, msg: BridgeUpdate) {
         match msg {
             BridgeUpdate::Connected => {
+                let was_disconnected = !self.state.connected;
                 self.state.connected = true;
                 self.state.last_error = None;
+                if was_disconnected {
+                    self.state.push_notification(
+                        NotificationKind::Success,
+                        self.lang
+                            .t("已连接到 proxifierd 守护进程", "Connected to proxifierd daemon"),
+                    );
+                }
             }
             BridgeUpdate::Disconnected(err) => {
                 self.state.connected = false;
@@ -237,8 +270,8 @@ impl ProxifierApp {
             } => {
                 self.state.connected = true;
                 self.state.last_error = None;
-                if let Some(ref flag) = self.tray_enabled {
-                    flag.store(status.enabled, Ordering::Relaxed);
+                if let Some(ref tray) = self.tray {
+                    tray.enabled.store(status.enabled, Ordering::Relaxed);
                 }
                 self.state.status = Some(status);
                 self.state.profile = Some(*profile);
@@ -258,17 +291,24 @@ impl ProxifierApp {
                 self.state.apply_event(ev);
             }
             BridgeUpdate::Ack(msg) => {
-                self.state.toast = Some(msg);
+                self.state.toast = Some(msg.clone());
                 self.state.last_error = None;
+                self.state.push_notification(NotificationKind::Success, msg);
             }
             BridgeUpdate::Error(err) => {
-                self.state.last_error = Some(err);
+                self.state.last_error = Some(err.clone());
                 self.state.checker_running = false;
+                self.state.push_notification(NotificationKind::Error, err);
             }
             BridgeUpdate::CheckResults(results) => {
                 self.state.checker_running = false;
                 self.state.checker_results = results;
-                self.state.toast = Some("Proxy check completed".into());
+                let msg = self
+                    .lang
+                    .t("代理连通性检测已完成", "Proxy check completed")
+                    .to_string();
+                self.state.toast = Some(msg.clone());
+                self.state.push_notification(NotificationKind::Info, msg);
             }
             BridgeUpdate::SimulateResult {
                 summary,
@@ -481,7 +521,25 @@ impl ProxifierApp {
             .unwrap_or_else(|| lang.t("未连接", "Disconnected").into());
         let (tx_bps, rx_bps) = self.state.latest_rates();
 
-        TitleBar::new().h(px(46.0)).child(
+        let title_bar = TitleBar::new().h(px(46.0)).on_close_window(cx.listener(
+            |this, _, window, cx| {
+                if this.tray.is_some() {
+                    window.minimize_window();
+                    this.state.push_notification(
+                        NotificationKind::Info,
+                        this.lang.t(
+                            "已最小化到系统托盘，点击托盘图标可恢复窗口",
+                            "Minimized to system tray — click tray icon to restore",
+                        ),
+                    );
+                    cx.notify();
+                } else {
+                    window.remove_window();
+                }
+            },
+        ));
+
+        title_bar.child(
             h_flex()
                 .flex_1()
                 .h_full()
@@ -523,8 +581,8 @@ impl ProxifierApp {
                                     if let Some(ref mut st) = this.state.status {
                                         st.enabled = next;
                                     }
-                                    if let Some(ref flag) = this.tray_enabled {
-                                        flag.store(next, Ordering::Relaxed);
+                                    if let Some(ref tray) = this.tray {
+                                        tray.enabled.store(next, Ordering::Relaxed);
                                     }
                                     this.bridge.send(UiCommand::SetEnabled(next));
                                     cx.notify();
@@ -961,35 +1019,75 @@ impl ProxifierApp {
             );
         }
 
-        if let Some(ref err) = self.state.last_error {
-            return Some(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_1()
-                    .bg(theme.danger)
-                    .text_color(theme.danger_foreground)
-                    .text_xs()
-                    .child(format!("Error: {err}"))
-                    .into_any_element(),
-            );
-        }
-        if let Some(ref toast) = self.state.toast {
-            return Some(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_1()
-                    .bg(theme.secondary)
-                    .text_color(theme.foreground)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .child(toast.clone())
-                    .into_any_element(),
-            );
-        }
+        // Connected state toasts and errors are displayed as floating bottom-right notifications.
         None
+    }
+
+    fn render_notifications(&mut self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.state.notifications.is_empty() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let items = self.state.notifications.clone();
+
+        Some(
+            v_flex()
+                .absolute()
+                .bottom(px(16.0))
+                .right(px(16.0))
+                .w(px(360.0))
+                .gap_2()
+                .children(items.into_iter().map(|n| {
+                    let nid = n.id;
+                    let (badge, accent_border) = match n.kind {
+                        NotificationKind::Success => (Tag::success().xsmall().child("OK"), theme.success),
+                        NotificationKind::Error => (Tag::danger().xsmall().child("ERR"), theme.danger),
+                        NotificationKind::Warning => {
+                            (Tag::warning().xsmall().child("WARN"), theme.warning)
+                        }
+                        NotificationKind::Info => (Tag::info().xsmall().child("INFO"), theme.primary),
+                    };
+
+                    h_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(accent_border)
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(badge)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(n.message),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("notif-close-{nid}")))
+                                .cursor_pointer()
+                                .xsmall()
+                                .ghost()
+                                .label("✕")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.dismiss_notification(nid);
+                                    cx.notify();
+                                })),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_bottom_dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1155,5 +1253,6 @@ impl Render for ProxifierApp {
                     .child(div().flex_1().h_full().overflow_hidden().child(center_content)),
             )
             .children(modals::render_overlay(self, cx))
+            .children(self.render_notifications(cx))
     }
 }

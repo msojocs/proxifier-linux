@@ -46,7 +46,7 @@ fn main() {
         .init();
 
     let (bridge, updates_rx) = spawn_ipc_bridge(cli.socket.clone());
-    let tray_enabled_flag = if cli.no_tray {
+    let tray_handles = if cli.no_tray {
         None
     } else {
         Some(spawn_system_tray(bridge.clone()))
@@ -59,34 +59,36 @@ fn main() {
         ThemeMode::Dark
     };
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        Theme::change(initial_mode, None, cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(initial_mode, None, cx);
 
-        let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..TitleBar::window_options()
-        };
+            let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..TitleBar::window_options()
+            };
 
-        let bridge = bridge.clone();
-        let tray_flag = tray_enabled_flag.clone();
-        let socket_display = socket_display.clone();
+            let bridge = bridge.clone();
+            let tray_handles = tray_handles.clone();
+            let socket_display = socket_display.clone();
 
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title("Proxifier for Linux");
-            cx.new(|cx| {
-                ProxifierApp::new(
-                    socket_display,
-                    bridge,
-                    updates_rx,
-                    tray_flag,
-                    initial_mode == ThemeMode::Dark,
-                    window,
-                    cx,
-                )
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("Proxifier for Linux");
+                cx.new(|cx| {
+                    ProxifierApp::new(
+                        socket_display,
+                        bridge,
+                        updates_rx,
+                        tray_handles,
+                        initial_mode == ThemeMode::Dark,
+                        window,
+                        cx,
+                    )
+                })
             })
-        })
-        .expect("failed to open Proxifier main window");
-    });
+            .expect("failed to open Proxifier main window");
+        });
 }
