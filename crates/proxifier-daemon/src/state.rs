@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -178,6 +178,14 @@ impl ConnectionRegistry {
         inner.history.push_back(snapshot);
     }
 
+    pub fn update_by_id(&self, id: u64, tx_bytes: u64, rx_bytes: u64) {
+        let mut inner = self.inner.lock().expect("registry lock poisoned");
+        if let Some(conn) = inner.active.get_mut(&id) {
+            conn.tx_bytes = tx_bytes;
+            conn.rx_bytes = rx_bytes;
+        }
+    }
+
     pub fn update_by_cookie(&self, cookie: u64, tx_bytes: u64, rx_bytes: u64) -> Option<u64> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         let id = *inner.cookie_to_id.get(&cookie)?;
@@ -270,12 +278,173 @@ impl ConnectionRegistry {
     }
 }
 
+const CONN_LOOP_WINDOW: Duration = Duration::from_secs(2);
+const CONN_LOOP_THRESHOLD: usize = 10;
+const CONN_LOOP_PID_TTL: Duration = Duration::from_secs(60);
+
+const DNS_LOOP_WINDOW: Duration = Duration::from_secs(2);
+const DNS_LOOP_THRESHOLD: usize = 12;
+const DNS_LOOP_DOMAIN_TTL: Duration = Duration::from_secs(30);
+
+const LOOP_LOG_COOLDOWN: Duration = Duration::from_secs(5);
+
+struct LoopDetectorInner {
+    conn_hits: HashMap<(u32, String, String), VecDeque<Instant>>,
+    looping_pids: HashMap<u32, Instant>,
+    conn_log_cooldown: HashMap<u32, Instant>,
+    dns_hits: HashMap<String, VecDeque<Instant>>,
+    looping_domains: HashMap<String, Instant>,
+    dns_log_cooldown: HashMap<String, Instant>,
+}
+
+/// Proxifier-style detector for infinite connection loops and infinite DNS resolution loops.
+pub struct LoopDetector {
+    inner: Mutex<LoopDetectorInner>,
+}
+
+impl LoopDetector {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(LoopDetectorInner {
+                conn_hits: HashMap::new(),
+                looping_pids: HashMap::new(),
+                conn_log_cooldown: HashMap::new(),
+                dns_hits: HashMap::new(),
+                looping_domains: HashMap::new(),
+                dns_log_cooldown: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Records a proxy-bound connection attempt for `(pid, target, via)` and returns
+    /// `(is_loop, should_log)` when an infinite connection loop is detected.
+    pub fn check_connection_loop(
+        &self,
+        pid: u32,
+        target: &str,
+        via: &str,
+    ) -> (bool, bool) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("loop detector lock poisoned");
+
+        // Fast-path: PID already flagged as looping within TTL.
+        if let Some(flagged_at) = inner.looping_pids.get(&pid).copied() {
+            if now.duration_since(flagged_at) < CONN_LOOP_PID_TTL {
+                inner.looping_pids.insert(pid, now);
+                let should_log = inner
+                    .conn_log_cooldown
+                    .get(&pid)
+                    .is_none_or(|t| now.duration_since(*t) >= LOOP_LOG_COOLDOWN);
+                if should_log {
+                    inner.conn_log_cooldown.insert(pid, now);
+                }
+                return (true, should_log);
+            } else {
+                inner.looping_pids.remove(&pid);
+            }
+        }
+
+        // Bound map growth on long-running daemons.
+        if inner.conn_hits.len() > 4096 {
+            inner.conn_hits.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.duration_since(*t) <= CONN_LOOP_WINDOW)
+            });
+        }
+
+        let key = (pid, target.to_string(), via.to_string());
+        let q = inner.conn_hits.entry(key).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > CONN_LOOP_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.push_back(now);
+
+        if q.len() >= CONN_LOOP_THRESHOLD {
+            inner.looping_pids.insert(pid, now);
+            inner.conn_log_cooldown.insert(pid, now);
+            return (true, true);
+        }
+
+        (false, false)
+    }
+
+    /// Records a DNS query for `domain` and returns `(is_loop, should_log)` when an
+    /// infinite DNS resolution loop is detected (either rapid repeated queries for the
+    /// same domain or querying a configured proxy server's own hostname).
+    pub fn check_dns_loop(
+        &self,
+        domain: &str,
+        is_proxy_hostname: bool,
+    ) -> (bool, bool) {
+        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("loop detector lock poisoned");
+
+        if is_proxy_hostname {
+            let should_log = inner
+                .dns_log_cooldown
+                .get(&key)
+                .is_none_or(|t| now.duration_since(*t) >= LOOP_LOG_COOLDOWN);
+            if should_log {
+                inner.dns_log_cooldown.insert(key, now);
+            }
+            return (true, should_log);
+        }
+
+        if let Some(flagged_at) = inner.looping_domains.get(&key).copied() {
+            if now.duration_since(flagged_at) < DNS_LOOP_DOMAIN_TTL {
+                inner.looping_domains.insert(key.clone(), now);
+                let should_log = inner
+                    .dns_log_cooldown
+                    .get(&key)
+                    .is_none_or(|t| now.duration_since(*t) >= LOOP_LOG_COOLDOWN);
+                if should_log {
+                    inner.dns_log_cooldown.insert(key, now);
+                }
+                return (true, should_log);
+            } else {
+                inner.looping_domains.remove(&key);
+            }
+        }
+
+        if inner.dns_hits.len() > 4096 {
+            inner.dns_hits.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.duration_since(*t) <= DNS_LOOP_WINDOW)
+            });
+        }
+
+        let q = inner.dns_hits.entry(key.clone()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > DNS_LOOP_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.push_back(now);
+
+        if q.len() >= DNS_LOOP_THRESHOLD {
+            inner.looping_domains.insert(key.clone(), now);
+            inner.dns_log_cooldown.insert(key, now);
+            return (true, true);
+        }
+
+        (false, false)
+    }
+}
+
 pub struct DaemonContext {
     pub active: ArcSwap<ActiveRuntime>,
     pub enabled: AtomicBool,
     pub proc_cache: Arc<ProcCache>,
     pub ebpf: Option<Arc<EbpfRuntime>>,
     pub connections: ConnectionRegistry,
+    pub loop_detector: LoopDetector,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     traffic_history: Mutex<VecDeque<TrafficSample>>,
     logs: Mutex<VecDeque<LogEntry>>,
@@ -298,6 +467,7 @@ impl DaemonContext {
             proc_cache,
             ebpf,
             connections: ConnectionRegistry::new(),
+            loop_detector: LoopDetector::new(),
             events_tx,
             traffic_history: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_SAMPLES)),
             logs: Mutex::new(VecDeque::with_capacity(256)),
@@ -517,5 +687,45 @@ impl DaemonContext {
             chain_count: rt.profile.chains.len(),
             rule_count: rt.profile.rules.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_infinite_connection_loop_after_threshold() {
+        let det = LoopDetector::new();
+        for _ in 0..(CONN_LOOP_THRESHOLD - 1) {
+            let (is_loop, _) = det.check_connection_loop(4242, "1.2.3.4:443", "local-socks5");
+            assert!(!is_loop);
+        }
+        let (is_loop, should_log) = det.check_connection_loop(4242, "1.2.3.4:443", "local-socks5");
+        assert!(is_loop);
+        assert!(should_log);
+
+        // Subsequent connections from the same looping PID are immediately flagged
+        let (is_loop2, should_log2) = det.check_connection_loop(4242, "5.6.7.8:443", "local-socks5");
+        assert!(is_loop2);
+        assert!(!should_log2); // log rate-limited during cooldown
+    }
+
+    #[test]
+    fn detects_infinite_dns_loop_and_proxy_hostname() {
+        let det = LoopDetector::new();
+        // Proxy server hostname immediately triggers loop bypass
+        let (is_loop, should_log) = det.check_dns_loop("proxy.example.com", true);
+        assert!(is_loop);
+        assert!(should_log);
+
+        // Repeated rapid queries for the same domain trigger DNS loop detection
+        for _ in 0..(DNS_LOOP_THRESHOLD - 1) {
+            let (is_loop, _) = det.check_dns_loop("loop.example.org", false);
+            assert!(!is_loop);
+        }
+        let (is_loop, should_log) = det.check_dns_loop("loop.example.org", false);
+        assert!(is_loop);
+        assert!(should_log);
     }
 }

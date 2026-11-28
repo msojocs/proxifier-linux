@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use proxifier_core::config::ProfileConfig;
+use proxifier_core::dns::parse_dns_question;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
@@ -115,6 +116,42 @@ pub fn spawn_dns_servers(listeners: BoundDnsListeners, ctx: Arc<DaemonContext>) 
     }
 }
 
+async fn resolve_dns_query(query: &[u8], ctx: &DaemonContext) -> Result<Vec<u8>, proxifier_core::dns::DnsError> {
+    let rt = ctx.active.load();
+    let mut force_local = false;
+
+    if rt.profile.daemon.detect_dns_loop
+        && let Ok((_, _, q)) = parse_dns_question(query)
+    {
+        let qname_lc = q.qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let is_proxy_host = rt.profile.proxies.iter().any(|p| {
+            p.address
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&qname_lc)
+        });
+        let (is_loop, should_log) = ctx.loop_detector.check_dns_loop(&qname_lc, is_proxy_host);
+        if is_loop {
+            force_local = true;
+            if should_log {
+                warn!(
+                    domain = %qname_lc,
+                    proxy_host = is_proxy_host,
+                    "infinite DNS resolution loop detected; bypassing Fake-IP"
+                );
+                ctx.push_log(
+                    "WARN",
+                    format!(
+                        "Infinite DNS resolution loop detected for \"{qname_lc}\"; bypassing Fake-IP to resolve directly"
+                    ),
+                );
+            }
+        }
+    }
+
+    rt.dns.handle_query_with_options(query, force_local).await
+}
+
 async fn udp_dns_loop(sock: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -124,8 +161,7 @@ async fn udp_dns_loop(sock: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 let sock_clone = Arc::clone(&sock);
                 let ctx_clone = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    let dns = Arc::clone(&ctx_clone.active.load().dns);
-                    match dns.handle_query(&query).await {
+                    match resolve_dns_query(&query, &ctx_clone).await {
                         Ok(resp) => {
                             let _ = sock_clone.send_to(&resp, peer).await;
                         }
@@ -174,8 +210,7 @@ async fn handle_tcp_dns(mut stream: TcpStream, ctx: Arc<DaemonContext>) -> Resul
         let mut query = vec![0u8; len];
         stream.read_exact(&mut query).await?;
 
-        let dns = Arc::clone(&ctx.active.load().dns);
-        if let Ok(resp) = dns.handle_query(&query).await {
+        if let Ok(resp) = resolve_dns_query(&query, &ctx).await {
             let resp_len = (resp.len() as u16).to_be_bytes();
             stream.write_all(&resp_len).await?;
             stream.write_all(&resp).await?;

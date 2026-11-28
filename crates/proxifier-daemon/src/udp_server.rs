@@ -171,7 +171,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         }
 
         // Resolve proxy config if routing via Proxy or Chain (UDP uses first healthy SOCKS5 member).
-        let udp_proxy = match &rule_match.action {
+        let mut udp_proxy = match &rule_match.action {
             RuleAction::Direct => None,
             RuleAction::Proxy { proxy_id } => rt.profile.find_proxy(proxy_id).cloned(),
             RuleAction::Chain { chain_id } => rt.profile.find_chain(chain_id).and_then(|c| {
@@ -182,6 +182,32 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
             }),
             RuleAction::Block => unreachable!(),
         };
+
+        if rt.profile.daemon.detect_connection_loop
+            && let Some(ref proxy_cfg) = udp_proxy
+        {
+            let target_str = target.to_string();
+            let (is_loop, should_log) = ctx.loop_detector.check_connection_loop(
+                meta.pid,
+                &target_str,
+                &proxy_cfg.id,
+            );
+            if is_loop {
+                if should_log {
+                    ctx.push_log(
+                        "WARN",
+                        format!(
+                            "{} (PID {}) - {} (UDP) infinite connection loop detected through proxy {}; switching to Direct",
+                            proc_info.display_name(),
+                            meta.pid,
+                            target_str,
+                            proxy_cfg.id
+                        ),
+                    );
+                }
+                udp_proxy = None;
+            }
+        }
 
         let is_direct = udp_proxy.is_none();
         let record_conn = !is_direct || rt.profile.daemon.track_direct_stats;
@@ -244,6 +270,10 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 outbound_iface,
                 connect_timeout,
                 rx,
+                Arc::clone(&ctx_clone),
+                conn_id,
+                is_direct,
+                record_conn,
             )
             .await;
 
@@ -282,10 +312,41 @@ async fn run_udp_session(
     outbound_iface: Option<String>,
     connect_timeout: Duration,
     mut rx_from_client: mpsc::Receiver<Vec<u8>>,
+    ctx: Arc<DaemonContext>,
+    conn_id: u64,
+    is_direct: bool,
+    record_conn: bool,
 ) -> (u64, u64, ConnectionStatus) {
     const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+    const REPORT_INTERVAL: Duration = Duration::from_millis(500);
     let mut tx_bytes = 0u64;
     let mut rx_bytes = 0u64;
+    let mut reported_tx = 0u64;
+    let mut reported_rx = 0u64;
+    let mut last_report = std::time::Instant::now();
+
+    let mut maybe_report = |tx_now: u64, rx_now: u64, force: bool| {
+        if !record_conn {
+            return;
+        }
+        if !force && last_report.elapsed() < REPORT_INTERVAL {
+            return;
+        }
+        let d_tx = tx_now.saturating_sub(reported_tx);
+        let d_rx = rx_now.saturating_sub(reported_rx);
+        if d_tx > 0 || d_rx > 0 {
+            ctx.record_traffic_bytes(d_tx, d_rx, is_direct);
+            ctx.connections.update_by_id(conn_id, tx_now, rx_now);
+            ctx.emit(DaemonEvent::ConnectionUpdated {
+                conn_id,
+                tx_bytes: tx_now,
+                rx_bytes: rx_now,
+            });
+            reported_tx = tx_now;
+            reported_rx = rx_now;
+            last_report = std::time::Instant::now();
+        }
+    };
 
     if let Some(proxy_cfg) = udp_proxy {
         let session = match Socks5UdpSession::establish_with_interface(
@@ -309,6 +370,7 @@ async fn run_udp_session(
                     match pkt {
                         Ok(Some(data)) => {
                             tx_bytes = tx_bytes.saturating_add(data.len() as u64);
+                            maybe_report(tx_bytes, rx_bytes, false);
                             if session.send_datagram(&target, &data).await.is_err() {
                                 break;
                             }
@@ -320,6 +382,7 @@ async fn run_udp_session(
                     match res {
                         Ok(Ok((_from, n))) => {
                             rx_bytes = rx_bytes.saturating_add(n as u64);
+                            maybe_report(tx_bytes, rx_bytes, false);
                             if listener.send_to(&reply_buf[..n], client_peer).await.is_err() {
                                 break;
                             }
@@ -329,6 +392,7 @@ async fn run_udp_session(
                 }
             }
         }
+        maybe_report(tx_bytes, rx_bytes, true);
         return (tx_bytes, rx_bytes, ConnectionStatus::Closed);
     }
 
@@ -355,6 +419,7 @@ async fn run_udp_session(
                 match pkt {
                     Ok(Some(data)) => {
                         tx_bytes = tx_bytes.saturating_add(data.len() as u64);
+                        maybe_report(tx_bytes, rx_bytes, false);
                         if upstream.send(&data).await.is_err() {
                             break;
                         }
@@ -366,6 +431,7 @@ async fn run_udp_session(
                 match res {
                     Ok(Ok(n)) => {
                         rx_bytes = rx_bytes.saturating_add(n as u64);
+                        maybe_report(tx_bytes, rx_bytes, false);
                         if listener.send_to(&reply_buf[..n], client_peer).await.is_err() {
                             break;
                         }
@@ -376,5 +442,6 @@ async fn run_udp_session(
         }
     }
 
+    maybe_report(tx_bytes, rx_bytes, true);
     (tx_bytes, rx_bytes, ConnectionStatus::Closed)
 }

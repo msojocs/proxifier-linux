@@ -22,6 +22,7 @@ pub enum UiCommand {
         dry_run: bool,
         target_socket: PathBuf,
     },
+    RestartDaemon,
     SetEnabled(bool),
     SetLeakPrevention(bool),
     ReloadProfile,
@@ -152,6 +153,15 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                             tokio::spawn(async move {
                                 launch_daemon(dry_run, target_socket, sock_tx_clone, child_slot, tx)
                                     .await;
+                            });
+                        }
+                        UiCommand::RestartDaemon => {
+                            let current_sock = sock_rx.borrow().clone();
+                            let tx = upd_tx.clone();
+                            let sock_tx_clone = sock_tx.clone();
+                            let child_slot = Arc::clone(&managed_child);
+                            tokio::spawn(async move {
+                                restart_daemon(current_sock, sock_tx_clone, child_slot, tx).await;
                             });
                         }
                         UiCommand::Shutdown(done_tx) => {
@@ -535,6 +545,136 @@ async fn launch_daemon(
     }
 }
 
+async fn restart_daemon(
+    current_socket: PathBuf,
+    sock_tx: watch::Sender<PathBuf>,
+    managed_child: Arc<Mutex<Option<Child>>>,
+    tx: std_mpsc::Sender<BridgeUpdate>,
+) {
+    let has_managed_dry_run = managed_child
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+
+    if has_managed_dry_run || current_socket == Path::new("/tmp/proxifier.sock") {
+        launch_daemon(true, current_socket, sock_tx, managed_child, tx).await;
+        return;
+    }
+
+    let has_systemd_unit = Path::new("/usr/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/etc/systemd/system/proxifierd.service").exists();
+
+    if has_systemd_unit {
+        let _ = tx.send(BridgeUpdate::Ack(
+            "正在通过 Polkit (pkexec) 重启 systemd proxifierd 服务...".into(),
+        ));
+        let status = tokio::task::spawn_blocking(|| {
+            Command::new("pkexec")
+                .args(["systemctl", "restart", "proxifierd"])
+                .status()
+        })
+        .await;
+        match status {
+            Ok(Ok(s)) if s.success() => {
+                let _ = sock_tx.send(current_socket);
+                let _ = tx.send(BridgeUpdate::Ack("proxifierd 服务已重启，正在重连...".into()));
+            }
+            Ok(Ok(s)) => {
+                let _ = tx.send(BridgeUpdate::Error(format!(
+                    "pkexec systemctl restart 失败或已取消 (exit={s})"
+                )));
+            }
+            Ok(Err(err)) => {
+                let _ = tx.send(BridgeUpdate::Error(format!("调用 pkexec 失败: {err}")));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeUpdate::Error(format!("重启任务异常: {err}")));
+            }
+        }
+        return;
+    }
+
+    let Some(bin) = find_proxifierd_binary() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到 proxifierd 可执行文件，请先运行 `cargo build -p proxifier-daemon`".into(),
+        ));
+        return;
+    };
+    let Some(cfg) = find_default_config() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+        ));
+        return;
+    };
+    let Some(ebpf) = find_ebpf_object() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到 eBPF 字节码 (target/bpfel-unknown-none/release/proxifier-ebpf)".into(),
+        ));
+        return;
+    };
+
+    let _ = tx.send(BridgeUpdate::Ack(
+        "正在弹出管理员授权窗口 (pkexec) 重启 proxifierd...".into(),
+    ));
+
+    let log_path = PathBuf::from("/tmp/proxifierd-pkexec.log");
+    let log_file = std::fs::File::create(&log_path).ok();
+    let stdout_cfg = log_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let stderr_cfg = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+
+    let spawn_res = Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg("pkill -x proxifierd || true; sleep 0.3; exec \"$1\" --config \"$2\" --ebpf-path \"$3\" --ipc-socket \"$4\"")
+        .arg("_")
+        .arg(&bin)
+        .arg(&cfg)
+        .arg(&ebpf)
+        .arg(&current_socket)
+        .stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
+        .spawn();
+
+    match spawn_res {
+        Ok(mut child) => {
+            let _ = sock_tx.send(current_socket.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Ok(status) = child.wait()
+                    && !status.success()
+                {
+                    let detail = std::fs::read_to_string(&log_path)
+                        .ok()
+                        .map(|s| {
+                            s.lines()
+                                .rev()
+                                .take(3)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("exit={status}"));
+                    let _ = tx.send(BridgeUpdate::Error(format!(
+                        "proxifierd 重启退出 ({status}): {detail}（完整日志: {}）",
+                        log_path.display()
+                    )));
+                }
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BridgeUpdate::Error(format!("无法调用 pkexec ({err})")));
+        }
+    }
+}
+
 async fn fetch_full_snapshot(socket_path: &PathBuf) -> Result<BridgeUpdate, String> {
     let mut client = IpcClient::connect(socket_path)
         .await
@@ -810,6 +950,7 @@ async fn execute_command(
         UiCommand::RefreshAll
         | UiCommand::SwitchSocket(_)
         | UiCommand::StartDaemon { .. }
+        | UiCommand::RestartDaemon
         | UiCommand::Shutdown(_) => {
             unreachable!()
         }

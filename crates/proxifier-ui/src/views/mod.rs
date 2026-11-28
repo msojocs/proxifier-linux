@@ -31,8 +31,8 @@ use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, ActiveModal, BottomDockTab, NavTab, NotificationKind, SimulationOutput, UiState,
-    MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
+    format_rate, ActiveModal, BottomDockTab, LogFontSize, LogVerbosity, NavTab, NotificationKind,
+    SimulationOutput, UiState, MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
 };
 use crate::tray::TrayHandles;
 
@@ -59,7 +59,10 @@ pub struct ProxifierApp {
     pub conn_resizing_col: Option<(usize, f32, f32)>,
     pub conn_h_scroll: ScrollHandle,
 
-    // Rules editor & simulator inputs
+    // Rules table layout & editor/simulator inputs
+    pub rule_col_widths: [f32; 8],
+    pub rule_resizing_col: Option<(usize, f32, f32)>,
+    pub rule_h_scroll: ScrollHandle,
     pub sim_app: Entity<InputState>,
     pub sim_host: Entity<InputState>,
     pub sim_port: Entity<InputState>,
@@ -87,8 +90,11 @@ pub struct ProxifierApp {
     pub new_proxy_cred_ref: Entity<InputState>,
     pub new_proxy_proto: ProxyProtocol,
 
-    // Logs filter & scroll handles
+    // Logs filter, verbosity, font size, selection & scroll handles
     pub log_level_filter: Option<String>,
+    pub log_verbosity: LogVerbosity,
+    pub log_font_size: LogFontSize,
+    pub log_selected_indices: std::collections::BTreeSet<usize>,
     pub dock_log_scroll: ScrollHandle,
     pub logs_list_scroll: UniformListScrollHandle,
 }
@@ -235,6 +241,9 @@ impl ProxifierApp {
             conn_col_widths: connections::DEFAULT_COL_WIDTHS,
             conn_resizing_col: None,
             conn_h_scroll: ScrollHandle::new(),
+            rule_col_widths: rules::DEFAULT_COL_WIDTHS,
+            rule_resizing_col: None,
+            rule_h_scroll: ScrollHandle::new(),
             sim_app,
             sim_host,
             sim_port,
@@ -259,6 +268,9 @@ impl ProxifierApp {
             new_proxy_cred_ref,
             new_proxy_proto: ProxyProtocol::Socks5,
             log_level_filter: None,
+            log_verbosity: LogVerbosity::Normal,
+            log_font_size: LogFontSize::Medium,
+            log_selected_indices: std::collections::BTreeSet::new(),
             dock_log_scroll: ScrollHandle::new(),
             logs_list_scroll: UniformListScrollHandle::new(),
         }
@@ -645,7 +657,7 @@ impl ProxifierApp {
                                 .label(if leak_prevention {
                                     lang.t("防泄露开", "Kill-Switch ON")
                                 } else {
-                                    lang.t("Fail-Open", "Fail-Open")
+                                    lang.t("防泄露关", "Fail-Open")
                                 })
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     let next = *checked;
@@ -919,14 +931,30 @@ impl ProxifierApp {
                             .child(self.state.socket_path.clone()),
                     )
                     .child(
-                        Button::new("sidebar-refresh")
-                            .cursor_pointer()
-                            .xsmall()
-                            .outline()
-                            .label(lang.t("重连 / 同步", "Reconnect / Sync"))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.bridge.send(UiCommand::RefreshAll);
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("sidebar-refresh")
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .flex_1()
+                                    .label(lang.t("重连 / 同步", "Sync"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send(UiCommand::RefreshAll);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sidebar-restart-daemon")
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .secondary()
+                                    .flex_1()
+                                    .label(lang.t("重启服务", "Restart"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send(UiCommand::RestartDaemon);
+                                    })),
+                            ),
                     ),
             )
     }
@@ -1330,12 +1358,24 @@ impl Render for ProxifierApp {
                     let min_w = connections::MIN_COL_WIDTHS[col_idx];
                     this.conn_col_widths[col_idx] = (start_w + delta).clamp(min_w, 800.0);
                     cx.notify();
+                } else if let Some((col_idx, start_x, start_w)) = this.rule_resizing_col {
+                    if !ev.dragging() {
+                        this.rule_resizing_col = None;
+                        cx.notify();
+                        return;
+                    }
+                    let delta = f32::from(ev.position.x) - start_x;
+                    let min_w = rules::MIN_COL_WIDTHS[col_idx];
+                    this.rule_col_widths[col_idx] = (start_w + delta).clamp(min_w, 800.0);
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.conn_resizing_col.take().is_some() {
+                    let cleared_conn = this.conn_resizing_col.take().is_some();
+                    let cleared_rule = this.rule_resizing_col.take().is_some();
+                    if cleared_conn || cleared_rule {
                         cx.notify();
                     }
                 }),

@@ -92,6 +92,13 @@ pub struct DaemonConfig {
     /// Allowed Unix group name for IPC mutating operations (`SO_PEERCRED` check).
     #[serde(default = "default_ipc_allowed_group")]
     pub ipc_allowed_group: Option<String>,
+    /// Detect infinite connection loops (e.g. local proxy client routed back into itself)
+    /// and automatically fall back to Direct to break the loop.
+    #[serde(default = "default_true")]
+    pub detect_connection_loop: bool,
+    /// Detect infinite DNS resolution loops and bypass Fake-IP / break recursive lookups.
+    #[serde(default = "default_true")]
+    pub detect_dns_loop: bool,
 }
 
 fn default_listen_port_v4() -> u16 {
@@ -151,6 +158,8 @@ impl Default for DaemonConfig {
             outbound_interface: None,
             leak_prevention: false,
             ipc_allowed_group: default_ipc_allowed_group(),
+            detect_connection_loop: true,
+            detect_dns_loop: true,
         }
     }
 }

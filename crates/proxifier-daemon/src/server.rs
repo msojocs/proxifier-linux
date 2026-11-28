@@ -1,4 +1,5 @@
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use proxifier_core::proxy::{
 use proxifier_core::rules::MatchContext;
 use proxifier_core::sniff::peek_stream_hostname;
 use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -133,7 +135,7 @@ async fn handle_connection(
     }
 
     let dst_host_owned = resolved_domain.map(|(d, _)| d);
-    let rule_match = rt.rules.evaluate(&MatchContext {
+    let mut rule_match = rt.rules.evaluate(&MatchContext {
         app_name: proc_info.display_name(),
         exe_path: proc_info.exe_path.as_deref(),
         dst_ip: orig_dst.ip(),
@@ -154,6 +156,45 @@ async fn handle_connection(
         Some(host) => TargetAddr::Domain(host.clone(), orig_dst.port()),
         None => TargetAddr::Socket(orig_dst),
     };
+
+    // Infinite Connection Loop Detection (Proxifier-style):
+    // If a process repeatedly loops proxy-bound connections to the same target,
+    // break the loop by routing directly.
+    if rt.profile.daemon.detect_connection_loop {
+        let proxy_via = match &rule_match.action {
+            RuleAction::Proxy { proxy_id } => Some(proxy_id.as_str()),
+            RuleAction::Chain { chain_id } => Some(chain_id.as_str()),
+            _ => None,
+        };
+        if let Some(via_label) = proxy_via {
+            let target_str = proxy_target.to_string();
+            let (is_loop, should_log) =
+                ctx.loop_detector
+                    .check_connection_loop(meta.pid, &target_str, via_label);
+            if is_loop {
+                if should_log {
+                    warn!(
+                        app = proc_info.display_name(),
+                        pid = meta.pid,
+                        target = %target_str,
+                        via = via_label,
+                        "infinite connection loop detected; bypassing directly"
+                    );
+                    ctx.push_log(
+                        "WARN",
+                        format!(
+                            "{} (PID {}) - {} infinite connection loop detected through proxy {via_label}; switching to Direct",
+                            proc_info.display_name(),
+                            meta.pid,
+                            target_str
+                        ),
+                    );
+                }
+                rule_match.action = RuleAction::Direct;
+                rule_match.rule_name = "Loop Bypass (Direct)".into();
+            }
+        }
+    }
 
     if matches!(rule_match.action, RuleAction::Block) {
         let snap = ConnectionSnapshot {
@@ -285,8 +326,14 @@ async fn handle_connection(
     let is_direct = matches!(rule_match.action, RuleAction::Direct);
     let record_conn = !is_direct || rt.profile.daemon.track_direct_stats;
     let started_at_ms = now_ms();
+    let report_interval = Duration::from_millis(
+        rt.profile
+            .daemon
+            .stats_report_interval_ms
+            .clamp(250, 2000),
+    );
 
-    let (tx, rx, status) = if record_conn {
+    let (tx, rx, status, reported_tx, reported_rx) = if record_conn {
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let snap = ConnectionSnapshot {
             conn_id,
@@ -337,27 +384,73 @@ async fn handle_connection(
             "TCP connection established"
         );
 
-        tokio::select! {
-            res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+        let tx_counter = Arc::new(AtomicU64::new(0));
+        let rx_counter = Arc::new(AtomicU64::new(0));
+        let reported_tx = Arc::new(AtomicU64::new(0));
+        let reported_rx = Arc::new(AtomicU64::new(0));
+
+        let reporter = {
+            let ctx_r = Arc::clone(&ctx);
+            let tx_c = Arc::clone(&tx_counter);
+            let rx_c = Arc::clone(&rx_counter);
+            let rep_tx = Arc::clone(&reported_tx);
+            let rep_rx = Arc::clone(&reported_rx);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(report_interval);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let cur_tx = tx_c.load(Ordering::Relaxed);
+                    let cur_rx = rx_c.load(Ordering::Relaxed);
+                    let prev_tx = rep_tx.swap(cur_tx, Ordering::Relaxed);
+                    let prev_rx = rep_rx.swap(cur_rx, Ordering::Relaxed);
+                    let d_tx = cur_tx.saturating_sub(prev_tx);
+                    let d_rx = cur_rx.saturating_sub(prev_rx);
+                    if d_tx > 0 || d_rx > 0 {
+                        ctx_r.record_traffic_bytes(d_tx, d_rx, is_direct);
+                        ctx_r.connections.update_by_id(conn_id, cur_tx, cur_rx);
+                        ctx_r.emit(DaemonEvent::ConnectionUpdated {
+                            conn_id,
+                            tx_bytes: cur_tx,
+                            rx_bytes: cur_rx,
+                        });
+                    }
+                }
+            })
+        };
+
+        let status = tokio::select! {
+            res = relay_bidirectional_counted(client, upstream, Arc::clone(&tx_counter), Arc::clone(&rx_counter)) => {
                 match res {
-                    Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
-                    Err(_) => (0, 0, ConnectionStatus::Error),
+                    Ok(()) => ConnectionStatus::Closed,
+                    Err(_) => ConnectionStatus::Error,
                 }
             }
             _ = kill_rx => {
                 info!(conn_id, "connection forcibly killed via IPC");
-                (0, 0, ConnectionStatus::Closed)
+                ConnectionStatus::Closed
             }
-        }
+        };
+
+        reporter.abort();
+        let final_tx = tx_counter.load(Ordering::Relaxed);
+        let final_rx = rx_counter.load(Ordering::Relaxed);
+        let already_tx = reported_tx.load(Ordering::Relaxed);
+        let already_rx = reported_rx.load(Ordering::Relaxed);
+        (final_tx, final_rx, status, already_tx, already_rx)
     } else {
         match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-            Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
-            Err(_) => (0, 0, ConnectionStatus::Error),
+            Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed, tx, rx),
+            Err(_) => (0, 0, ConnectionStatus::Error, 0, 0),
         }
     };
 
     if record_conn {
-        ctx.record_traffic_bytes(tx, rx, is_direct);
+        let rem_tx = tx.saturating_sub(reported_tx);
+        let rem_rx = rx.saturating_sub(reported_rx);
+        if rem_tx > 0 || rem_rx > 0 {
+            ctx.record_traffic_bytes(rem_tx, rem_rx, is_direct);
+        }
         ctx.connections.close_by_id(conn_id, tx, rx, status);
         ctx.emit(DaemonEvent::ConnectionClosed {
             conn_id,
@@ -380,4 +473,45 @@ async fn handle_connection(
     }
     debug!(conn_id, tx_bytes = tx, rx_bytes = rx, status = ?status, "TCP connection closed");
     Ok(())
+}
+
+async fn relay_bidirectional_counted(
+    client: TcpStream,
+    upstream: TcpStream,
+    tx_counter: Arc<AtomicU64>,
+    rx_counter: Arc<AtomicU64>,
+) -> std::io::Result<()> {
+    let (mut c_rd, mut c_wr) = client.into_split();
+    let (mut u_rd, mut u_wr) = upstream.into_split();
+
+    let c2u = async {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = c_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = u_wr.shutdown().await;
+                break;
+            }
+            u_wr.write_all(&buf[..n]).await?;
+            tx_counter.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok::<(), std::io::Error>(())
+    };
+
+    let u2c = async {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = u_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = c_wr.shutdown().await;
+                break;
+            }
+            c_wr.write_all(&buf[..n]).await?;
+            rx_counter.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok::<(), std::io::Error>(())
+    };
+
+    let (r1, r2) = tokio::join!(c2u, u2c);
+    r1.and(r2)
 }

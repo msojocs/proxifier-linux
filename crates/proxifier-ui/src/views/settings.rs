@@ -297,6 +297,42 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         cx.notify();
                     }),
                     &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-detect-conn-loop",
+                    lang.t(
+                        "无限连接循环检测（Infinite Connection Loop）",
+                        "Infinite Connection Loop Detection",
+                    ),
+                    lang.t(
+                        "检测本地代理或应用触发的连接死循环，自动切换直连以打破循环",
+                        "Detect recursive proxy connection loops and automatically route directly to break them",
+                    ),
+                    daemon_cfg.detect_connection_loop,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.detect_connection_loop = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-detect-dns-loop",
+                    lang.t(
+                        "无限域名解析循环检测（Infinite DNS Loop）",
+                        "Infinite DNS Resolution Loop Detection",
+                    ),
+                    lang.t(
+                        "检测高频重复的域名解析死循环，自动跳过 Fake-IP 并直连上游解析以打破循环",
+                        "Detect recursive DNS resolution loops and bypass Fake-IP to resolve directly",
+                    ),
+                    daemon_cfg.detect_dns_loop,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.detect_dns_loop = next);
+                        cx.notify();
+                    }),
+                    &theme,
                 )),
         )
         .child(
@@ -378,6 +414,16 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_modal = Some(ActiveModal::ImportPpx);
                                     cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("set-restart-daemon")
+                                .cursor_pointer()
+                                .small()
+                                .secondary()
+                                .label(lang.t("重启守护进程", "Restart Daemon"))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.bridge.send(UiCommand::RestartDaemon);
                                 })),
                         ),
                 ),

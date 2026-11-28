@@ -44,6 +44,56 @@ pub enum BottomDockTab {
     LiveLogs,
 }
 
+/// Proxifier-style log verbosity level for the Live Logs panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogVerbosity {
+    ErrorsOnly,
+    Normal,
+    Verbose,
+    Debug,
+}
+
+impl LogVerbosity {
+    pub fn matches_level(self, level: &str) -> bool {
+        match self {
+            Self::ErrorsOnly => level.eq_ignore_ascii_case("error"),
+            Self::Normal => {
+                level.eq_ignore_ascii_case("error")
+                    || level.eq_ignore_ascii_case("warn")
+                    || level.eq_ignore_ascii_case("info")
+            }
+            Self::Verbose => !level.eq_ignore_ascii_case("debug") && !level.eq_ignore_ascii_case("trace"),
+            Self::Debug => true,
+        }
+    }
+}
+
+/// Font size presets for the Live Logs panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFontSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl LogFontSize {
+    pub fn font_px(self) -> f32 {
+        match self {
+            Self::Small => 11.0,
+            Self::Medium => 12.5,
+            Self::Large => 14.5,
+        }
+    }
+
+    pub fn row_height_px(self) -> f32 {
+        match self {
+            Self::Small => 20.0,
+            Self::Medium => 23.0,
+            Self::Large => 27.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppStatRow {
     pub app_name: String,

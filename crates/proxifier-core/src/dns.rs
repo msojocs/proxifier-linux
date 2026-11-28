@@ -473,8 +473,18 @@ impl DnsEngine {
 
     /// Handles a raw DNS query payload and produces the DNS response bytes.
     pub async fn handle_query(&self, query: &[u8]) -> Result<Vec<u8>, DnsError> {
+        self.handle_query_with_options(query, false).await
+    }
+
+    /// Handles a raw DNS query payload, optionally bypassing Fake-IP (`force_local = true`)
+    /// to break infinite DNS resolution loops.
+    pub async fn handle_query_with_options(
+        &self,
+        query: &[u8],
+        force_local: bool,
+    ) -> Result<Vec<u8>, DnsError> {
         let (_txid, _flags, q) = parse_dns_question(query)?;
-        let use_fake_ip = self.effective_proxy_dns() && !self.is_excluded(&q.qname);
+        let use_fake_ip = !force_local && self.effective_proxy_dns() && !self.is_excluded(&q.qname);
 
         if use_fake_ip {
             let ttl = self.config.fake_ip_ttl_secs;
@@ -518,6 +528,10 @@ impl DnsEngine {
                 Ok(resp)
             }
             Err(err) => {
+                if force_local {
+                    // Do not fall back to Fake-IP when breaking a DNS loop; return SERVFAIL (rcode=2).
+                    return Ok(build_empty_response(query, &q, 2));
+                }
                 // In Auto mode, fall back immediately to Fake-IP if local DNS failed!
                 if self.config.mode == DnsMode::Auto && !self.is_excluded(&q.qname) {
                     if self.local_dns_available.swap(false, Ordering::Relaxed) {
