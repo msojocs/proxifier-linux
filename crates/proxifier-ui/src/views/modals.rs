@@ -4,7 +4,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -493,12 +493,16 @@ fn render_rule_simulator_body(
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(Tag::info().small().child(format!(
+                        .child(Tag::color(ColorName::Blue).small().child(format!(
                             "{}: {}",
                             lang.t("命中规则", "Matched Rule"),
                             sim.rule_name
                         )))
-                        .child(Tag::primary().small().child(format_action(&sim.action))),
+                        .child(
+                            Tag::color(ColorName::Green)
+                                .small()
+                                .child(format_action(&sim.action)),
+                        ),
                 )
         }))
         .child(
@@ -1338,9 +1342,9 @@ fn render_proxy_checker_body(
                                 .items_center()
                                 .text_xs()
                                 .child(if r.success {
-                                    Tag::success().xsmall().child("PASS")
+                                    Tag::color(ColorName::Green).xsmall().child("PASS")
                                 } else {
-                                    Tag::danger().xsmall().child("FAIL")
+                                    Tag::color(ColorName::Red).xsmall().child("FAIL")
                                 })
                                 .child(
                                     div()

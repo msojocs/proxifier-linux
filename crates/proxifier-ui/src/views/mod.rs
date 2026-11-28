@@ -57,7 +57,6 @@ pub struct ProxifierApp {
 
     // Connections filters & table layout
     pub conn_search: Entity<InputState>,
-    pub conn_active_only: bool,
     pub conn_sort: Option<(ConnSortCol, bool)>,
     pub conn_col_widths: [f32; 8],
     pub conn_resizing_col: Option<(usize, f32, f32)>,
@@ -315,7 +314,6 @@ impl ProxifierApp {
             set_outbound_iface,
             set_connect_timeout,
             conn_search,
-            conn_active_only: false,
             conn_sort: None,
             conn_col_widths: connections::DEFAULT_COL_WIDTHS,
             conn_resizing_col: None,
@@ -848,7 +846,9 @@ impl ProxifierApp {
                                 .small()
                                 .child(lang.t("已连接", "Connected"))
                         } else {
-                            Tag::danger().small().child(lang.t("未连接", "Disconnected"))
+                            Tag::color(ColorName::Red)
+                                .small()
+                                .child(lang.t("未连接", "Disconnected"))
                         })
                         .child(
                             Tag::secondary()
@@ -1211,7 +1211,11 @@ impl ProxifierApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(Tag::warning().small().child("后台守护进程未运行"))
+                                    .child(
+                                        Tag::color(ColorName::Yellow)
+                                            .small()
+                                            .child("后台守护进程未运行"),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -1363,19 +1367,30 @@ impl ProxifierApp {
                 .children(items.into_iter().map(|n| {
                     let nid = n.id;
                     let (badge, accent_border) = match n.kind {
-                        NotificationKind::Success => {
-                            (Tag::success().xsmall().child(lang.t("成功", "OK")), theme.success)
-                        }
-                        NotificationKind::Error => {
-                            (Tag::danger().xsmall().child(lang.t("错误", "ERR")), theme.danger)
-                        }
+                        NotificationKind::Success => (
+                            Tag::color(ColorName::Green)
+                                .xsmall()
+                                .child(lang.t("成功", "OK")),
+                            theme.success,
+                        ),
+                        NotificationKind::Error => (
+                            Tag::color(ColorName::Red)
+                                .xsmall()
+                                .child(lang.t("错误", "ERR")),
+                            theme.danger,
+                        ),
                         NotificationKind::Warning => (
-                            Tag::warning().xsmall().child(lang.t("警告", "WARN")),
+                            Tag::color(ColorName::Yellow)
+                                .xsmall()
+                                .child(lang.t("警告", "WARN")),
                             theme.warning,
                         ),
-                        NotificationKind::Info => {
-                            (Tag::info().xsmall().child(lang.t("提示", "INFO")), theme.primary)
-                        }
+                        NotificationKind::Info => (
+                            Tag::color(ColorName::Blue)
+                                .xsmall()
+                                .child(lang.t("提示", "INFO")),
+                            theme.primary,
+                        ),
                     };
 
                     h_flex()

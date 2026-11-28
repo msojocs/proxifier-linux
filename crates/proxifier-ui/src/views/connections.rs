@@ -3,7 +3,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -31,9 +30,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
     let theme = cx.theme().clone();
     let lang = app.lang;
     let query = app.conn_search.read(cx).value().to_string();
-    let mut filtered = app
-        .state
-        .filtered_connection_indices(&query, app.conn_active_only);
+    let mut filtered = app.state.filtered_connection_indices(&query);
     if let Some((sort_col, ascending)) = app.conn_sort {
         app.state
             .sort_connection_indices(&mut filtered, sort_col, ascending, current_unix_ms());
@@ -205,9 +202,11 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     .child(format!("{duration} Closed"))
                             }
                             ConnectionStatus::Blocked => {
-                                Tag::warning().xsmall().child("Blocked")
+                                Tag::color(ColorName::Yellow).xsmall().child("Blocked")
                             }
-                            ConnectionStatus::Error => Tag::danger().xsmall().child("Error"),
+                            ConnectionStatus::Error => {
+                                Tag::color(ColorName::Red).xsmall().child("Error")
+                            }
                         };
                         let is_killable =
                             conn.status == ConnectionStatus::Active && !conn.kernel_fast_path;
@@ -396,17 +395,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     h_flex()
                         .gap_3()
                         .items_center()
-                        .child(div().w(px(320.0)).child(Input::new(&app.conn_search).small()))
-                        .child(
-                            Switch::new("conn-active-only")
-                                .cursor_pointer()
-                                .checked(app.conn_active_only)
-                                .label(lang.t("仅显示活跃", "Active Only"))
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.conn_active_only = *checked;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(div().w(px(320.0)).child(Input::new(&app.conn_search).small())),
                 )
                 .child(
                     h_flex()

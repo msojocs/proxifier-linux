@@ -176,6 +176,7 @@ pub fn render(
                         .flex_1()
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .pl_2()
                         .pr_1()
                         .child(title),
                 )
@@ -263,6 +264,7 @@ pub fn render(
                     div()
                         .w(cell_w(0))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -270,7 +272,7 @@ pub fn render(
                         .child(format!("{}", idx + 1)),
                 )
                 .child(
-                    div().w(cell_w(1)).flex_shrink_0().pr_2().child(
+                    div().w(cell_w(1)).flex_shrink_0().pl_2().pr_2().child(
                         Switch::new(SharedString::from(format!("rule-en-{idx}")))
                             .cursor_pointer()
                             .checked(rule.enabled)
@@ -289,6 +291,7 @@ pub fn render(
                     div()
                         .w(cell_w(2))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -299,6 +302,7 @@ pub fn render(
                     div()
                         .w(cell_w(3))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -308,6 +312,7 @@ pub fn render(
                     div()
                         .w(cell_w(4))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -317,6 +322,7 @@ pub fn render(
                     div()
                         .w(cell_w(5))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -326,6 +332,7 @@ pub fn render(
                     div()
                         .w(cell_w(6))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .child(
@@ -339,6 +346,7 @@ pub fn render(
                     h_flex()
                         .w(cell_w(7))
                         .flex_shrink_0()
+                        .pl_2()
                         .gap_1()
                         .overflow_hidden()
                         .child(
@@ -416,11 +424,12 @@ pub fn render(
                 .items_center()
                 .bg(theme.secondary.opacity(0.5))
                 .text_xs()
-                .child(div().w(cell_w(0)).flex_shrink_0().pr_2().child("*"))
+                .child(div().w(cell_w(0)).flex_shrink_0().pl_2().pr_2().child("*"))
                 .child(
                     div()
                         .w(cell_w(1))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -430,6 +439,7 @@ pub fn render(
                     div()
                         .w(cell_w(2))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -440,6 +450,7 @@ pub fn render(
                     div()
                         .w(cell_w(3))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .child(lang.t("任意", "Any")),
                 )
@@ -447,6 +458,7 @@ pub fn render(
                     div()
                         .w(cell_w(4))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .child(lang.t("任意", "Any")),
                 )
@@ -454,6 +466,7 @@ pub fn render(
                     div()
                         .w(cell_w(5))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .child(lang.t("任意", "Any")),
                 )
@@ -461,6 +474,7 @@ pub fn render(
                     div()
                         .w(cell_w(6))
                         .flex_shrink_0()
+                        .pl_2()
                         .pr_2()
                         .overflow_hidden()
                         .child(
@@ -470,7 +484,7 @@ pub fn render(
                                 .accessibility_label(lang.t("默认规则动作", "Default rule action")),
                         ),
                 )
-                .child(div().w(cell_w(7)).flex_shrink_0().overflow_hidden()),
+                .child(div().w(cell_w(7)).flex_shrink_0().pl_2().overflow_hidden()),
         );
 
     v_flex()

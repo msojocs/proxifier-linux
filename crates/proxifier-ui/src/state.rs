@@ -458,8 +458,8 @@ impl UiState {
         }
     }
 
-    /// Returns filtered indices into `self.connections` matching search query and active-only flag.
-    pub fn filtered_connection_indices(&self, query: &str, active_only: bool) -> Vec<usize> {
+    /// Returns filtered indices into `self.connections` matching the search query.
+    pub fn filtered_connection_indices(&self, query: &str) -> Vec<usize> {
         let q = query.trim().to_ascii_lowercase();
         let track_direct = self.track_direct_stats_enabled();
         self.connections
@@ -467,9 +467,6 @@ impl UiState {
             .enumerate()
             .filter(|(_, c)| {
                 if !track_direct && is_direct_connection(c) {
-                    return false;
-                }
-                if active_only && c.status != ConnectionStatus::Active {
                     return false;
                 }
                 if q.is_empty() {
@@ -831,8 +828,8 @@ mod tests {
             status: ConnectionStatus::Closed,
         });
 
-        assert_eq!(st.filtered_connection_indices("github", false), vec![1]);
-        assert_eq!(st.filtered_connection_indices("", true).len(), 1);
+        assert_eq!(st.filtered_connection_indices("github"), vec![1]);
+        assert_eq!(st.filtered_connection_indices("").len(), 2);
         // Closed connection stays visible as Closed for 3s before auto-removal
         assert_eq!(st.connections.len(), 2);
         assert_eq!(st.connections[0].conn_id, 2);
@@ -891,7 +888,7 @@ mod tests {
         st.apply_event(DaemonEvent::ConnectionOpened(c1));
         st.apply_event(DaemonEvent::ConnectionOpened(c2));
 
-        let mut idx = st.filtered_connection_indices("", false);
+        let mut idx = st.filtered_connection_indices("");
         st.sort_connection_indices(&mut idx, ConnSortCol::App, true, 10_000);
         assert_eq!(st.connections[idx[0]].app_name, "alpha");
 
