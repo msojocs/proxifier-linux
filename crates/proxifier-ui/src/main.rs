@@ -1,3 +1,4 @@
+mod i18n;
 mod ipc_bridge;
 mod state;
 mod tray;

@@ -34,6 +34,7 @@ pub fn render_compact_log_tail(
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
+    let lang = app.lang;
     let level_filter = app.log_level_filter.clone();
     let filtered: Vec<usize> = app
         .state
@@ -94,7 +95,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .cursor_pointer()
                         .xsmall()
                         .outline()
-                        .label("Clear")
+                        .label(lang.t("清空日志", "Clear"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.logs.clear();
                             cx.notify();

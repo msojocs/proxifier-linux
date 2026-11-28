@@ -1,8 +1,10 @@
 pub mod connections;
 pub mod dns;
 pub mod logs;
+pub mod modals;
 pub mod proxies;
 pub mod rules;
+pub mod settings;
 pub mod traffic;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +25,10 @@ use gpui_kit::{
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol};
 
+use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, BottomDockTab, NavTab, SimulationOutput, UiState, MAX_UI_LOGS,
+    format_rate, ActiveModal, BottomDockTab, NavTab, SimulationOutput, UiState, MAX_UI_LOGS,
     MAX_UI_TRAFFIC_SAMPLES,
 };
 
@@ -34,12 +37,16 @@ pub struct ProxifierApp {
     pub bridge: IpcBridgeHandle,
     pub tray_enabled: Option<Arc<AtomicBool>>,
     pub active_tab: NavTab,
+    pub active_modal: Option<ActiveModal>,
+    pub lang: Lang,
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
     pub dark_mode: bool,
 
-    // Connection assistant input
+    // Connection assistant & settings inputs
     pub socket_input: Entity<InputState>,
+    pub set_outbound_iface: Entity<InputState>,
+    pub set_connect_timeout: Entity<InputState>,
 
     // Connections filters
     pub conn_search: Entity<InputState>,
@@ -93,6 +100,13 @@ impl ProxifierApp {
             InputState::new(window, cx)
                 .placeholder("/run/proxifier/daemon.sock or /tmp/proxifier.sock")
                 .default_value(initial_socket)
+        });
+        let set_outbound_iface =
+            cx.new(|cx| InputState::new(window, cx).placeholder("eth0 / wg0 (optional)"));
+        let set_connect_timeout = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("10")
+                .default_value("10")
         });
         let conn_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter app, host, IP, rule, via..."));
@@ -162,10 +176,14 @@ impl ProxifierApp {
             bridge,
             tray_enabled,
             active_tab: NavTab::Connections,
+            active_modal: None,
+            lang: Lang::detect(),
             bottom_dock_open: true,
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
             socket_input,
+            set_outbound_iface,
+            set_connect_timeout,
             conn_search,
             conn_active_only: false,
             sim_app,
@@ -306,6 +324,113 @@ impl ProxifierApp {
         });
     }
 
+    pub fn open_rule_editor(
+        &mut self,
+        edit_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_app_picker = false;
+        if let Some(idx) = edit_idx
+            && let Some(rule) = self
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.rules.get(idx))
+                .cloned()
+        {
+            self.new_rule_name
+                .update(cx, |s, cx| s.set_value(rule.name, window, cx));
+            self.new_rule_apps.update(cx, |s, cx| {
+                s.set_value(rule.applications.join("; "), window, cx)
+            });
+            self.new_rule_hosts.update(cx, |s, cx| {
+                s.set_value(rule.target_hosts.join("; "), window, cx)
+            });
+            self.new_rule_ports.update(cx, |s, cx| {
+                s.set_value(rule.target_ports.join("; "), window, cx)
+            });
+            self.new_rule_uids
+                .update(cx, |s, cx| s.set_value(rule.uids.join("; "), window, cx));
+            self.new_rule_cgroups.update(cx, |s, cx| {
+                s.set_value(rule.cgroups.join("; "), window, cx)
+            });
+            self.new_rule_containers.update(cx, |s, cx| {
+                s.set_value(rule.container_ids.join("; "), window, cx)
+            });
+            let actions = self.available_rule_actions();
+            self.new_rule_action_idx = actions
+                .iter()
+                .position(|(_, a)| a == &rule.action)
+                .unwrap_or(0);
+        } else {
+            self.new_rule_name
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_apps
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_hosts
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_ports
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_uids
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_cgroups
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_containers
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_rule_action_idx = 0;
+        }
+        self.active_modal = Some(ActiveModal::RuleEditor(edit_idx));
+        cx.notify();
+    }
+
+    pub fn open_proxy_editor(
+        &mut self,
+        edit_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = edit_idx
+            && let Some(proxy) = self
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.proxies.get(idx))
+                .cloned()
+        {
+            self.new_proxy_id
+                .update(cx, |s, cx| s.set_value(proxy.id, window, cx));
+            self.new_proxy_addr
+                .update(cx, |s, cx| s.set_value(proxy.address, window, cx));
+            self.new_proxy_port
+                .update(cx, |s, cx| s.set_value(proxy.port.to_string(), window, cx));
+            self.new_proxy_iface.update(cx, |s, cx| {
+                s.set_value(proxy.interface.unwrap_or_default(), window, cx)
+            });
+            let cred_ref = proxy
+                .auth
+                .and_then(|a| a.credential_ref)
+                .unwrap_or_default();
+            self.new_proxy_cred_ref
+                .update(cx, |s, cx| s.set_value(cred_ref, window, cx));
+            self.new_proxy_proto = proxy.protocol;
+        } else {
+            self.new_proxy_id
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_proxy_addr
+                .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
+            self.new_proxy_port
+                .update(cx, |s, cx| s.set_value("1080", window, cx));
+            self.new_proxy_iface
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_proxy_cred_ref
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_proxy_proto = ProxyProtocol::Socks5;
+        }
+        self.active_modal = Some(ActiveModal::ProxyEditor(edit_idx));
+        cx.notify();
+    }
+
     pub fn available_rule_actions(&self) -> Vec<(String, RuleAction)> {
         let mut out = vec![
             ("Direct".to_string(), RuleAction::Direct),
@@ -334,6 +459,7 @@ impl ProxifierApp {
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let lang = self.lang;
         let connected = self.state.connected;
         let enabled = self
             .state
@@ -352,7 +478,7 @@ impl ProxifierApp {
             .status
             .as_ref()
             .map(|s| s.profile_name.clone())
-            .unwrap_or_else(|| "Disconnected".into());
+            .unwrap_or_else(|| lang.t("未连接", "Disconnected").into());
         let (tx_bps, rx_bps) = self.state.latest_rates();
 
         TitleBar::new().h(px(46.0)).child(
@@ -374,16 +500,24 @@ impl ProxifierApp {
                                 .child("Proxifier Linux"),
                         )
                         .child(if connected {
-                            Tag::success().small().child("Daemon Connected")
+                            Tag::success().small().child(lang.t("已连接", "Connected"))
                         } else {
-                            Tag::danger().small().child("Disconnected")
+                            Tag::danger().small().child(lang.t("未连接", "Disconnected"))
                         })
-                        .child(Tag::secondary().small().child(format!("Profile: {profile_name}")))
+                        .child(
+                            Tag::secondary()
+                                .small()
+                                .child(format!("{}: {profile_name}", lang.t("配置", "Profile"))),
+                        )
                         .child(
                             Switch::new("global-enable-switch")
                                 .cursor_pointer()
                                 .checked(enabled)
-                                .label(if enabled { "Active" } else { "Paused" })
+                                .label(if enabled {
+                                    lang.t("拦截中", "Active")
+                                } else {
+                                    lang.t("已暂停", "Paused")
+                                })
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     let next = *checked;
                                     if let Some(ref mut st) = this.state.status {
@@ -401,9 +535,9 @@ impl ProxifierApp {
                                 .cursor_pointer()
                                 .checked(leak_prevention)
                                 .label(if leak_prevention {
-                                    "Kill-Switch ON"
+                                    lang.t("防泄露开", "Kill-Switch ON")
                                 } else {
-                                    "Fail-Open"
+                                    lang.t("Fail-Open", "Fail-Open")
                                 })
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     let next = *checked;
@@ -424,7 +558,7 @@ impl ProxifierApp {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(format!(
-                                    "UP {}  |  DOWN {}",
+                                    "↑ {}  ↓ {}",
                                     format_rate(tx_bps),
                                     format_rate(rx_bps)
                                 )),
@@ -435,13 +569,13 @@ impl ProxifierApp {
                                 .small()
                                 .secondary()
                                 .label(if self.state.checker_running {
-                                    "Checking..."
+                                    lang.t("检测中...", "Checking...")
                                 } else {
-                                    "Proxy Checker"
+                                    lang.t("代理检测", "Checker")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = NavTab::Proxies;
                                     this.state.checker_running = true;
+                                    this.active_modal = Some(ActiveModal::ProxyChecker);
                                     this.bridge.send(UiCommand::CheckProxies {
                                         proxy_id: None,
                                         options: ProxyCheckOptions::default(),
@@ -454,9 +588,20 @@ impl ProxifierApp {
                                 .cursor_pointer()
                                 .small()
                                 .outline()
-                                .label("Reload")
+                                .label(lang.t("重载", "Reload"))
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.bridge.send(UiCommand::ReloadProfile);
+                                })),
+                        )
+                        .child(
+                            Button::new("hdr-lang")
+                                .cursor_pointer()
+                                .small()
+                                .outline()
+                                .label(lang.badge())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.lang = this.lang.toggle();
+                                    cx.notify();
                                 })),
                         )
                         .child(
@@ -464,7 +609,11 @@ impl ProxifierApp {
                                 .cursor_pointer()
                                 .small()
                                 .outline()
-                                .label(if self.dark_mode { "Light" } else { "Dark" })
+                                .label(if self.dark_mode {
+                                    lang.t("亮色", "Light")
+                                } else {
+                                    lang.t("暗色", "Dark")
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.dark_mode = !this.dark_mode;
                                     let mode = if this.dark_mode {
@@ -509,17 +658,31 @@ impl ProxifierApp {
         let fake_ip_cnt = self.state.fake_ip_entries.len();
         let logs_cnt = self.state.logs.len();
 
-        let nav_items: [(NavTab, &str, String); 6] = [
-            (NavTab::Connections, "Connections", active_conns.to_string()),
-            (NavTab::Traffic, "Traffic & Stats", String::new()),
-            (NavTab::Rules, "Rules", rules_cnt.to_string()),
+        let lang = self.lang;
+        let nav_items: [(NavTab, &str, String); 7] = [
+            (
+                NavTab::Connections,
+                lang.t("实时连接", "Connections"),
+                active_conns.to_string(),
+            ),
+            (
+                NavTab::Traffic,
+                lang.t("流量统计", "Traffic & Stats"),
+                String::new(),
+            ),
+            (NavTab::Rules, lang.t("代理规则", "Rules"), rules_cnt.to_string()),
             (
                 NavTab::Proxies,
-                "Proxies & Chains",
+                lang.t("代理与链", "Proxies & Chains"),
                 format!("{proxies_cnt}/{chains_cnt}"),
             ),
-            (NavTab::Dns, "DNS & Fake-IP", fake_ip_cnt.to_string()),
-            (NavTab::Logs, "Logs", logs_cnt.to_string()),
+            (
+                NavTab::Dns,
+                lang.t("DNS 解析", "DNS & Fake-IP"),
+                fake_ip_cnt.to_string(),
+            ),
+            (NavTab::Logs, lang.t("运行日志", "Logs"), logs_cnt.to_string()),
+            (NavTab::Settings, lang.t("系统设置", "Settings"), String::new()),
         ];
 
         let ebpf_status = match &self.state.status {
@@ -571,10 +734,24 @@ impl ProxifierApp {
                             .text_color(fg)
                             .text_sm()
                             .hover(|s| s.bg(theme.secondary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_tab = tab;
                                 if tab == NavTab::Dns {
                                     this.bridge.send(UiCommand::RefreshDnsCache);
+                                }
+                                if tab == NavTab::Settings
+                                    && let Some(ref prof) = this.state.profile
+                                {
+                                    let iface = prof
+                                        .daemon
+                                        .outbound_interface
+                                        .clone()
+                                        .unwrap_or_default();
+                                    let timeout = prof.daemon.connect_timeout_secs.to_string();
+                                    this.set_outbound_iface
+                                        .update(cx, |s, cx| s.set_value(iface, window, cx));
+                                    this.set_connect_timeout
+                                        .update(cx, |s, cx| s.set_value(timeout, window, cx));
                                 }
                                 cx.notify();
                             }))
@@ -817,6 +994,7 @@ impl ProxifierApp {
 
     fn render_bottom_dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let lang = self.lang;
         let dock_tab = self.bottom_dock_tab;
 
         v_flex()
@@ -847,7 +1025,7 @@ impl ProxifierApp {
                                     } else {
                                         gpui_kit::component::button::ButtonVariant::Ghost
                                     })
-                                    .label("Traffic Graph")
+                                    .label(lang.t("实时流量图", "Traffic Graph"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.bottom_dock_tab = BottomDockTab::TrafficGraph;
                                         this.bottom_dock_open = true;
@@ -863,7 +1041,11 @@ impl ProxifierApp {
                                     } else {
                                         gpui_kit::component::button::ButtonVariant::Ghost
                                     })
-                                    .label(format!("Live Logs ({})", self.state.logs.len()))
+                                    .label(format!(
+                                        "{} ({})",
+                                        lang.t("实时日志", "Live Logs"),
+                                        self.state.logs.len()
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.bottom_dock_tab = BottomDockTab::LiveLogs;
                                         this.bottom_dock_open = true;
@@ -877,9 +1059,9 @@ impl ProxifierApp {
                             .xsmall()
                             .ghost()
                             .label(if self.bottom_dock_open {
-                                "Collapse"
+                                lang.t("折叠", "Collapse")
                             } else {
-                                "Expand"
+                                lang.t("展开", "Expand")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bottom_dock_open = !this.bottom_dock_open;
@@ -910,6 +1092,7 @@ impl Render for ProxifierApp {
             NavTab::Proxies => proxies::render(self, cx).into_any_element(),
             NavTab::Dns => dns::render(self, cx).into_any_element(),
             NavTab::Logs => logs::render(self, cx).into_any_element(),
+            NavTab::Settings => settings::render(self, cx).into_any_element(),
         };
 
         let center_content = if self.bottom_dock_open {
@@ -957,6 +1140,7 @@ impl Render for ProxifierApp {
         };
 
         v_flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -970,5 +1154,6 @@ impl Render for ProxifierApp {
                     .child(self.render_sidebar(cx))
                     .child(div().flex_1().h_full().overflow_hidden().child(center_content)),
             )
+            .children(modals::render_overlay(self, cx))
     }
 }

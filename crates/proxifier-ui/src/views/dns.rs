@@ -12,6 +12,7 @@ use crate::views::ProxifierApp;
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
+    let lang = app.lang;
     let dns_cfg = app
         .state
         .profile
@@ -44,16 +45,19 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Name Resolution (Built-in DNS & Fake-IP)"),
+                                        .child(lang.t(
+                                            "域名解析（内置 DNS 与 Fake-IP 引擎）",
+                                            "Name Resolution (Built-in DNS & Fake-IP)",
+                                        )),
                                 )
                                 .child(
                                     Switch::new("dns-enabled-switch")
                                         .cursor_pointer()
                                         .checked(dns_cfg.enabled)
                                         .label(if dns_cfg.enabled {
-                                            "DNS Interception ON"
+                                            lang.t("DNS 拦截已开启", "DNS Interception ON")
                                         } else {
-                                            "DNS Interception OFF"
+                                            lang.t("DNS 拦截已关闭", "DNS Interception OFF")
                                         })
                                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                             let val = *checked;
@@ -148,7 +152,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .cursor_pointer()
                                 .xsmall()
                                 .outline()
-                                .label("Refresh")
+                                .label(lang.t("刷新缓存", "Refresh"))
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.bridge.send(UiCommand::RefreshDnsCache);
                                 })),

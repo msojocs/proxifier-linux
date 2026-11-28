@@ -16,6 +16,7 @@ use crate::views::ProxifierApp;
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
+    let lang = app.lang;
     let query = app.conn_search.read(cx).value().to_string();
     let filtered = app
         .state
@@ -43,7 +44,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             Switch::new("conn-active-only")
                                 .cursor_pointer()
                                 .checked(app.conn_active_only)
-                                .label("Active Only")
+                                .label(lang.t("仅显示活跃", "Active Only"))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     this.conn_active_only = *checked;
                                     cx.notify();
@@ -58,14 +59,17 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("Showing {count} connections")),
+                                .child(format!(
+                                    "{}: {count}",
+                                    lang.t("当前显示连接数", "Showing connections")
+                                )),
                         )
                         .child(
                             Button::new("conn-clear-closed")
                                 .cursor_pointer()
                                 .xsmall()
                                 .outline()
-                                .label("Clear Closed")
+                                .label(lang.t("清理已关闭", "Clear Closed"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state
                                         .connections
@@ -89,14 +93,14 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(120.0)).child("APPLICATION"))
-                .child(div().w(px(46.0)).child("PROTO"))
-                .child(div().flex_1().child("TARGET HOST : PORT"))
-                .child(div().w(px(140.0)).child("RULE"))
-                .child(div().w(px(130.0)).child("VIA"))
-                .child(div().w(px(76.0)).child("STATUS"))
-                .child(div().w(px(130.0)).child("TX / RX"))
-                .child(div().w(px(155.0)).child("QUICK ACTIONS")),
+                .child(div().w(px(120.0)).child(lang.t("应用程序", "APPLICATION")))
+                .child(div().w(px(46.0)).child(lang.t("协议", "PROTO")))
+                .child(div().flex_1().child(lang.t("目标地址 : 端口", "TARGET HOST : PORT")))
+                .child(div().w(px(140.0)).child(lang.t("命中规则", "RULE")))
+                .child(div().w(px(130.0)).child(lang.t("路由出口", "VIA")))
+                .child(div().w(px(76.0)).child(lang.t("状态", "STATUS")))
+                .child(div().w(px(130.0)).child(lang.t("上传 / 下载", "TX / RX")))
+                .child(div().w(px(155.0)).child(lang.t("快捷操作", "QUICK ACTIONS"))),
         )
         .child(if count == 0 {
             div()

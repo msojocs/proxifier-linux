@@ -20,6 +20,21 @@ pub enum NavTab {
     Proxies,
     Dns,
     Logs,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    /// Add a new rule (`None`) or edit an existing rule at `Some(index)`.
+    RuleEditor(Option<usize>),
+    /// Interactive Rule Simulator dry-run modal.
+    RuleSimulator,
+    /// Import a Proxifier `.ppx` XML profile modal.
+    ImportPpx,
+    /// Add a new proxy (`None`) or edit an existing proxy at `Some(index)`.
+    ProxyEditor(Option<usize>),
+    /// Proxy Checker diagnostics modal.
+    ProxyChecker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

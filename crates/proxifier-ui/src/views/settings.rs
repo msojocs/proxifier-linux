@@ -1,0 +1,406 @@
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
+use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled};
+
+use crate::i18n::Lang;
+use crate::ipc_bridge::UiCommand;
+use crate::state::ActiveModal;
+use crate::views::ProxifierApp;
+
+pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let lang = app.lang;
+    let enabled = app
+        .state
+        .status
+        .as_ref()
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let daemon_cfg = app
+        .state
+        .profile
+        .as_ref()
+        .map(|p| p.daemon.clone())
+        .unwrap_or_default();
+
+    v_flex()
+        .size_full()
+        .p_4()
+        .gap_4()
+        .child(
+            // Section 1: Appearance & Language
+            v_flex()
+                .w_full()
+                .p_4()
+                .gap_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(lang.t("界面与语言", "Appearance & Language")),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(lang.t("界面语言", "Interface Language")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(lang.t(
+                                            "在中英文界面之间实时切换",
+                                            "Switch between Simplified Chinese and English immediately",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("set-lang-zh")
+                                        .cursor_pointer()
+                                        .small()
+                                        .with_variant(if lang == Lang::Zh {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label("简体中文")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lang = Lang::Zh;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-lang-en")
+                                        .cursor_pointer()
+                                        .small()
+                                        .with_variant(if lang == Lang::En {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label("English")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lang = Lang::En;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(lang.t("主题配色", "Color Theme")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(lang.t(
+                                            "切换暗色或亮色原生界面主题",
+                                            "Toggle Dark or Light native GPU theme",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("set-theme-dark")
+                                        .cursor_pointer()
+                                        .small()
+                                        .with_variant(if app.dark_mode {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label(lang.t("暗色", "Dark"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dark_mode = true;
+                                            Theme::change(ThemeMode::Dark, Some(window), cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-theme-light")
+                                        .cursor_pointer()
+                                        .small()
+                                        .with_variant(if !app.dark_mode {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label(lang.t("亮色", "Light"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dark_mode = false;
+                                            Theme::change(ThemeMode::Light, Some(window), cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            // Section 2: Proxifier-style Traffic Interception & Safety Switches
+            v_flex()
+                .w_full()
+                .p_4()
+                .gap_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(lang.t(
+                            "流量接管与安全选项（对标 Proxifier 设置）",
+                            "Traffic Handling & Safety Options",
+                        )),
+                )
+                .child(setting_switch_row(
+                    "set-global-enable",
+                    lang.t("启用全局透明代理拦截", "Enable Global Transparent Interception"),
+                    lang.t(
+                        "开启或暂停 eBPF 内核 cgroup v2 流量拦截（暂停时全部直连）",
+                        "Toggle eBPF cgroup v2 interception (pass-through when paused)",
+                    ),
+                    enabled,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        if let Some(ref mut st) = this.state.status {
+                            st.enabled = next;
+                        }
+                        this.bridge.send(UiCommand::SetEnabled(next));
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-leak-prevention",
+                    lang.t(
+                        "防泄露模式 / Kill-Switch（Fail-Close）",
+                        "Leak Prevention / Kill-Switch (Fail-Close)",
+                    ),
+                    lang.t(
+                        "禁止代理故障时回退直连，并强制通过代理侧 Fake-IP 解析域名以防 DNS 泄露",
+                        "Block direct fallback on proxy failure and force Fake-IP DNS to prevent leaks",
+                    ),
+                    daemon_cfg.leak_prevention,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        if let Some(ref mut st) = this.state.status {
+                            st.leak_prevention = next;
+                        }
+                        this.bridge.send(UiCommand::SetLeakPrevention(next));
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-handle-direct",
+                    lang.t("统计直连流量（Handle Direct Connections）", "Track Direct Connections"),
+                    lang.t(
+                        "通过内核 cgroup_skb 零拷贝采集 Direct 连接的上下行字节数",
+                        "Collect zero-copy byte statistics for Direct fast-path sockets via cgroup_skb",
+                    ),
+                    daemon_cfg.track_direct_stats,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.track_direct_stats = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-intercept-udp",
+                    lang.t("接管 UDP / QUIC 流量", "Intercept UDP / QUIC Traffic"),
+                    lang.t(
+                        "拦截非 DNS 的 UDP 数据报并通过 SOCKS5 UDP ASSOCIATE 透明转发",
+                        "Intercept non-DNS UDP datagrams via SOCKS5 UDP ASSOCIATE",
+                    ),
+                    daemon_cfg.intercept_udp,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.intercept_udp = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-sniff-tls",
+                    lang.t("TLS SNI 首包域名嗅探", "TLS SNI Hostname Sniffing"),
+                    lang.t(
+                        "对直连 IP 的 HTTPS 流量无消耗嗅探 ClientHello SNI 以匹配域名规则",
+                        "Zero-consumption peek of TLS ClientHello SNI for domain rule matching",
+                    ),
+                    daemon_cfg.sniff_tls_sni,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.sniff_tls_sni = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
+                    "set-sniff-http",
+                    lang.t("HTTP Host 首包域名嗅探", "HTTP Host Header Sniffing"),
+                    lang.t(
+                        "对明文 HTTP 流量嗅探 Host 请求头以匹配域名规则",
+                        "Peek plain HTTP Host headers for domain rule matching",
+                    ),
+                    daemon_cfg.sniff_http_host,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.sniff_http_host = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                )),
+        )
+        .child(
+            // Section 3: Advanced Network & Profile Management
+            v_flex()
+                .w_full()
+                .p_4()
+                .gap_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(lang.t("高级网络与配置文件", "Advanced Network & Profile")),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(lang.t("出站网卡 (SO_BINDTODEVICE):", "Outbound NIC:")),
+                        )
+                        .child(
+                            div()
+                                .w(px(180.0))
+                                .child(Input::new(&app.set_outbound_iface).small()),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(lang.t("连接超时(秒):", "Timeout (s):")),
+                        )
+                        .child(
+                            div()
+                                .w(px(80.0))
+                                .child(Input::new(&app.set_connect_timeout).small()),
+                        )
+                        .child(
+                            Button::new("set-save-net")
+                                .cursor_pointer()
+                                .small()
+                                .primary()
+                                .label(lang.t("保存网络设置", "Save Network"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let iface_raw =
+                                        this.set_outbound_iface.read(cx).value().trim().to_string();
+                                    let timeout_secs: u64 = this
+                                        .set_connect_timeout
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse()
+                                        .unwrap_or(10)
+                                        .clamp(1, 120);
+                                    this.save_profile_mutation(|p| {
+                                        p.daemon.outbound_interface =
+                                            (!iface_raw.is_empty()).then_some(iface_raw);
+                                        p.daemon.connect_timeout_secs = timeout_secs;
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("set-open-ppx")
+                                .cursor_pointer()
+                                .small()
+                                .outline()
+                                .label(lang.t("导入 Proxifier .ppx...", "Import .ppx Profile..."))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_modal = Some(ActiveModal::ImportPpx);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+}
+
+fn setting_switch_row(
+    id: &'static str,
+    title: &str,
+    description: &str,
+    checked: bool,
+    on_click: impl Fn(&bool, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .py_1()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.4))
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(description.to_string()),
+                ),
+        )
+        .child(
+            Switch::new(id)
+                .cursor_pointer()
+                .checked(checked)
+                .on_click(on_click),
+        )
+}
