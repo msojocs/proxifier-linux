@@ -45,8 +45,10 @@ pub fn bind_ipc_listener(socket_path: &Path) -> Result<BoundIpcListener> {
         }
     }
 
-    // Allow owner & group (e.g. `proxifier` group or PKEXEC_UID user) read/write access.
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660));
+    // Let an ordinary desktop process open the socket immediately after package
+    // installation. Mutating requests still require the `proxifier` group (or
+    // root) through the SO_PEERCRED check below.
+    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
     info!(socket = %socket_path.display(), "IPC Unix socket listener bound");
 
     Ok(BoundIpcListener {
@@ -397,6 +399,7 @@ mod tests {
     use super::*;
     use proxifier_core::config::{ProfileConfig, RuleProtocol};
     use proxifier_ipc::IpcClient;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use crate::proc_cache::ProcCache;
@@ -431,6 +434,14 @@ action = { type = "proxy", proxy_id = "s5" }
         let ctx = DaemonContext::new(active, proc_cache, None);
 
         let bound = bind_ipc_listener(&sock_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sock_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o666
+        );
         spawn_ipc_server(bound, Arc::clone(&ctx));
 
         let mut client = IpcClient::connect(&sock_path).await.unwrap();

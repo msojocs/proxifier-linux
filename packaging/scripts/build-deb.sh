@@ -62,10 +62,15 @@ systemd-sysusers /usr/lib/sysusers.d/proxifier.conf || true
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/proxifier.conf || true
 chown root:proxifier /etc/proxifier/config.toml || true
 chmod 0640 /etc/proxifier/config.toml || true
+chmod 0755 /run/proxifier || true
+if [ -S /run/proxifier/daemon.sock ]; then
+  chmod 0666 /run/proxifier/daemon.sock || true
+fi
 systemctl daemon-reload || true
+systemctl enable --now proxifierd || true
 echo "Proxifier for Linux installed. Add your desktop user to the 'proxifier' group:"
 echo "  sudo usermod -aG proxifier \$USER"
-echo "Then enable the daemon: sudo systemctl enable --now proxifierd"
+echo "The installer attempted to start the daemon. Log in again after joining the group to enable write access."
 EOF
 chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
 
