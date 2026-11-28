@@ -777,6 +777,20 @@ pub fn scan_running_apps(limit: usize) -> Vec<String> {
     names.into_iter().take(limit).collect()
 }
 
+/// Scans `/sys/class/net` for available Linux network interfaces (excluding `lo`), sorted by name.
+pub fn scan_network_interfaces() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut ifaces: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| !name.is_empty() && name != "lo")
+        .collect();
+    ifaces.sort();
+    ifaces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

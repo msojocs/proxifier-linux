@@ -32,12 +32,47 @@ use proxifier_core::config::{
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, ActiveModal, BottomDockTab, ConnSortCol, LogFontSize, LogVerbosity, NavTab,
-    NotificationKind, SimulationOutput, UiState, MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
+    format_rate, scan_network_interfaces, ActiveModal, BottomDockTab, ConnSortCol, LogFontSize,
+    LogVerbosity, NavTab, NotificationKind, SimulationOutput, UiState, MAX_UI_LOGS,
+    MAX_UI_TRAFFIC_SAMPLES,
 };
 use crate::tray::TrayHandles;
 
 pub type SharedUpdatesReceiver = Arc<Mutex<std_mpsc::Receiver<BridgeUpdate>>>;
+
+const NIC_AUTO_ZH: &str = "默认 (不绑定)";
+const NIC_AUTO_EN: &str = "Default (Auto)";
+
+pub fn nic_select_options(
+    lang: Lang,
+    current: Option<&str>,
+) -> (SearchableVec<SharedString>, usize) {
+    let mut items = vec![SharedString::from(lang.t(NIC_AUTO_ZH, NIC_AUTO_EN))];
+    let mut ifaces = scan_network_interfaces();
+    if let Some(cur) = current
+        && !cur.is_empty()
+        && !ifaces.iter().any(|x| x == cur)
+    {
+        ifaces.push(cur.to_string());
+    }
+    let mut selected = 0usize;
+    for iface in ifaces {
+        if current == Some(iface.as_str()) {
+            selected = items.len();
+        }
+        items.push(SharedString::from(iface));
+    }
+    (SearchableVec::new(items), selected)
+}
+
+pub fn parse_nic_selection(selected: Option<&SharedString>) -> Option<String> {
+    let val = selected?.as_ref().trim();
+    if val.is_empty() || val == NIC_AUTO_ZH || val == NIC_AUTO_EN {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
 
 pub struct ProxifierApp {
     pub state: UiState,
@@ -52,7 +87,7 @@ pub struct ProxifierApp {
 
     // Connection assistant & settings inputs
     pub socket_input: Entity<InputState>,
-    pub set_outbound_iface: Entity<InputState>,
+    pub set_outbound_iface_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub set_connect_timeout: Entity<InputState>,
 
     // Connections filters & table layout
@@ -93,7 +128,7 @@ pub struct ProxifierApp {
     pub new_proxy_id: Entity<InputState>,
     pub new_proxy_addr: Entity<InputState>,
     pub new_proxy_port: Entity<InputState>,
-    pub new_proxy_iface: Entity<InputState>,
+    pub new_proxy_iface_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub new_proxy_cred_ref: Entity<InputState>,
     pub new_proxy_proto_select: Entity<SelectState<SearchableVec<SharedString>>>,
 
@@ -132,8 +167,10 @@ impl ProxifierApp {
                 .placeholder("/run/proxifier/daemon.sock or /tmp/proxifier.sock")
                 .default_value(initial_socket)
         });
-        let set_outbound_iface =
-            cx.new(|cx| InputState::new(window, cx).placeholder("eth0 / wg0 (optional)"));
+        let set_outbound_iface_select = cx.new(|cx| {
+            let (items, sel) = nic_select_options(initial_lang, None);
+            SelectState::new(items, Some(IndexPath::default().row(sel)), window, cx)
+        });
         let set_connect_timeout = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("10")
@@ -203,8 +240,10 @@ impl ProxifierApp {
         let new_proxy_addr =
             cx.new(|cx| InputState::new(window, cx).placeholder("Address (127.0.0.1)"));
         let new_proxy_port = cx.new(|cx| InputState::new(window, cx).placeholder("Port (1080)"));
-        let new_proxy_iface =
-            cx.new(|cx| InputState::new(window, cx).placeholder("NIC (e.g. eth0, opt)"));
+        let new_proxy_iface_select = cx.new(|cx| {
+            let (items, sel) = nic_select_options(initial_lang, None);
+            SelectState::new(items, Some(IndexPath::default().row(sel)), window, cx)
+        });
         let new_proxy_cred_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
         let new_proxy_proto_select = cx.new(|cx| {
@@ -311,7 +350,7 @@ impl ProxifierApp {
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
             socket_input,
-            set_outbound_iface,
+            set_outbound_iface_select,
             set_connect_timeout,
             conn_search,
             conn_sort: None,
@@ -345,7 +384,7 @@ impl ProxifierApp {
             new_proxy_id,
             new_proxy_addr,
             new_proxy_port,
-            new_proxy_iface,
+            new_proxy_iface_select,
             new_proxy_cred_ref,
             new_proxy_proto_select,
             new_chain_id,
@@ -642,8 +681,10 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value(proxy.address, window, cx));
             self.new_proxy_port
                 .update(cx, |s, cx| s.set_value(proxy.port.to_string(), window, cx));
-            self.new_proxy_iface.update(cx, |s, cx| {
-                s.set_value(proxy.interface.unwrap_or_default(), window, cx)
+            let (nic_items, nic_sel) = nic_select_options(self.lang, proxy.interface.as_deref());
+            self.new_proxy_iface_select.update(cx, |s, cx| {
+                s.set_items(nic_items, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(nic_sel)), window, cx);
             });
             let cred_ref = proxy
                 .auth
@@ -667,8 +708,11 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
             self.new_proxy_port
                 .update(cx, |s, cx| s.set_value("1080", window, cx));
-            self.new_proxy_iface
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            let (nic_items, nic_sel) = nic_select_options(self.lang, None);
+            self.new_proxy_iface_select.update(cx, |s, cx| {
+                s.set_items(nic_items, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(nic_sel)), window, cx);
+            });
             self.new_proxy_cred_ref
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_proxy_proto_select.update(cx, |s, cx| {
@@ -1106,14 +1150,19 @@ impl ProxifierApp {
                                 if tab == NavTab::Settings
                                     && let Some(ref prof) = this.state.profile
                                 {
-                                    let iface = prof
-                                        .daemon
-                                        .outbound_interface
-                                        .clone()
-                                        .unwrap_or_default();
+                                    let (nic_items, nic_sel) = nic_select_options(
+                                        this.lang,
+                                        prof.daemon.outbound_interface.as_deref(),
+                                    );
                                     let timeout = prof.daemon.connect_timeout_secs.to_string();
-                                    this.set_outbound_iface
-                                        .update(cx, |s, cx| s.set_value(iface, window, cx));
+                                    this.set_outbound_iface_select.update(cx, |s, cx| {
+                                        s.set_items(nic_items, window, cx);
+                                        s.set_selected_index(
+                                            Some(IndexPath::default().row(nic_sel)),
+                                            window,
+                                            cx,
+                                        );
+                                    });
                                     this.set_connect_timeout
                                         .update(cx, |s, cx| s.set_value(timeout, window, cx));
                                 }

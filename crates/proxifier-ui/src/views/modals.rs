@@ -19,7 +19,7 @@ use proxifier_core::ppx::import_ppx_file;
 
 use crate::ipc_bridge::UiCommand;
 use crate::state::{scan_running_apps, ActiveModal, NotificationKind};
-use crate::views::ProxifierApp;
+use crate::views::{parse_nic_selection, ProxifierApp};
 
 fn split_semicolon(raw: &str) -> Vec<String> {
     raw.split([';', ','])
@@ -726,7 +726,11 @@ fn render_proxy_editor_body(
                         .text_color(theme.muted_foreground)
                         .child(lang.t("出站网卡 (可选):", "Outbound NIC (opt):")),
                 )
-                .child(div().flex_1().child(Input::new(&app.new_proxy_iface).small())),
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Select::new(&app.new_proxy_iface_select).small()),
+                ),
         )
         .child(
             h_flex()
@@ -781,8 +785,9 @@ fn render_proxy_editor_body(
                                 .trim()
                                 .parse()
                                 .unwrap_or(1080);
-                            let iface_raw =
-                                this.new_proxy_iface.read(cx).value().trim().to_string();
+                            let interface = parse_nic_selection(
+                                this.new_proxy_iface_select.read(cx).selected_value(),
+                            );
                             let cred_raw =
                                 this.new_proxy_cred_ref.read(cx).value().trim().to_string();
                             if id.is_empty() || addr.is_empty() || port == 0 {
@@ -819,7 +824,7 @@ fn render_proxy_editor_body(
                                 port,
                                 auth,
                                 label: None,
-                                interface: (!iface_raw.is_empty()).then_some(iface_raw),
+                                interface,
                             };
                             this.save_profile_mutation(|p| {
                                 if let Some(idx) = edit_idx
