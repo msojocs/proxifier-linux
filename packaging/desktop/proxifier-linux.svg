@@ -1,19 +1,145 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#1d4ed8"/>
+    <!-- Deep obsidian-indigo tile background -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1221"/>
+      <stop offset="52%" stop-color="#111C38"/>
+      <stop offset="100%" stop-color="#172554"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#34d399"/>
+
+    <!-- Subtle ambient top-left glow -->
+    <radialGradient id="ambientGlow" cx="30%" cy="22%" r="65%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B1221" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Bottom-right emerald aura -->
+    <radialGradient id="emeraldGlow" cx="78%" cy="78%" r="55%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0B1221" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Glass edge highlight -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.35"/>
     </linearGradient>
+
+    <!-- Primary proxied flow gradient (Cyan -> Blue -> Emerald) -->
+    <linearGradient id="flowMain" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+
+    <!-- Secondary direct/alternate path gradient -->
+    <linearGradient id="flowSub" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <!-- Central hexagonal shield/core fill -->
+    <linearGradient id="coreFill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for foreground emblem -->
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Subtle neon glow for the core node -->
+    <filter id="coreGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
-  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
-  <circle cx="34" cy="40" r="10" fill="#38bdf8"/>
-  <circle cx="94" cy="40" r="10" fill="#34d399"/>
-  <circle cx="34" cy="88" r="10" fill="#60a5fa"/>
-  <circle cx="94" cy="88" r="10" fill="#34d399"/>
-  <path d="M44 40 H84 M44 88 H84 M42 46 L86 82" stroke="url(#accent)" stroke-width="7" stroke-linecap="round" fill="none"/>
-  <circle cx="64" cy="64" r="13" fill="#0f172a" stroke="#38bdf8" stroke-width="5"/>
+
+  <!-- App Icon Squircle Base -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bgGrad)"/>
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#ambientGlow)"/>
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#emeraldGlow)"/>
+  <rect x="22" y="22" width="468" height="468" rx="110" fill="none" stroke="url(#rimGrad)" stroke-width="4"/>
+
+  <!-- Subtle technical circuit ring in background -->
+  <circle cx="256" cy="256" r="168" fill="none" stroke="#38BDF8" stroke-opacity="0.10" stroke-width="2" stroke-dasharray="10 12"/>
+  <circle cx="256" cy="256" r="126" fill="none" stroke="#60A5FA" stroke-opacity="0.12" stroke-width="2"/>
+
+  <!-- Traffic Routing Streams -->
+  <g filter="url(#softShadow)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Upper-left to lower-right proxied stream (S-curve through central relay) -->
+    <path
+      d="M 104 166 C 176 166, 196 256, 256 256 C 316 256, 336 346, 398 346"
+      stroke="url(#flowMain)"
+      stroke-width="24"
+    />
+    <!-- Arrowhead on lower-right exit -->
+    <path
+      d="M 372 316 L 408 346 L 372 376"
+      stroke="#34D399"
+      stroke-width="22"
+    />
+
+    <!-- Lower-left to upper-right proxied stream (crossing through central relay) -->
+    <path
+      d="M 104 346 C 176 346, 196 256, 256 256 C 316 256, 336 166, 398 166"
+      stroke="url(#flowSub)"
+      stroke-width="24"
+    />
+    <!-- Arrowhead on upper-right exit -->
+    <path
+      d="M 372 136 L 408 166 L 372 196"
+      stroke="#38BDF8"
+      stroke-width="22"
+    />
+  </g>
+
+  <!-- Source App Nodes (Left) -->
+  <g filter="url(#softShadow)">
+    <circle cx="104" cy="166" r="24" fill="#0F172A" stroke="#38BDF8" stroke-width="9"/>
+    <circle cx="104" cy="166" r="8" fill="#BAE6FD"/>
+
+    <circle cx="104" cy="346" r="24" fill="#0F172A" stroke="#818CF8" stroke-width="9"/>
+    <circle cx="104" cy="346" r="8" fill="#C7D2FE"/>
+  </g>
+
+  <!-- Central eBPF Proxy Core (Hexagonal Shield) -->
+  <g filter="url(#softShadow)">
+    <polygon
+      points="256,162 337,209 337,303 256,350 175,303 175,209"
+      fill="url(#coreFill)"
+      stroke="url(#flowMain)"
+      stroke-width="11"
+      stroke-linejoin="round"
+    />
+    <!-- Inner subtle hexagon accent -->
+    <polygon
+      points="256,182 320,219 320,293 256,330 192,293 192,219"
+      fill="none"
+      stroke="#38BDF8"
+      stroke-opacity="0.22"
+      stroke-width="2.5"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Stylized Geometric "P" Monogram inside the Core -->
+  <g filter="url(#coreGlow)">
+    <path
+      d="M 232 302 V 210 H 266 C 287 210, 300 222, 300 241 C 300 260, 287 272, 266 272 H 232"
+      fill="none"
+      stroke="url(#flowMain)"
+      stroke-width="18"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Glowing active indicator dot -->
+    <circle cx="288" cy="296" r="9" fill="#34D399"/>
+  </g>
 </svg>
