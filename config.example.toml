@@ -12,25 +12,30 @@ cgroup_path = "/sys/fs/cgroup"
 intercept_udp = true
 sniff_tls_sni = true
 sniff_http_host = true
-track_direct_stats = true
+track_direct_stats = false
 stats_report_interval_ms = 1000
 connect_timeout_secs = 10
-# Optional SO_BINDTODEVICE outbound interface (e.g. "eth0", "wg0")
-# outbound_interface = "eth0"
-# Strict DNS/IP Leak Prevention (Kill-Switch / Fail-Close mode)
 leak_prevention = false
-# Allowed Unix group for mutating IPC operations (SO_PEERCRED)
 ipc_allowed_group = "proxifier"
+detect_connection_loop = true
+detect_dns_loop = true
 
 [dns]
 enabled = true
-# Modes: "proxy" (Fake-IP), "local" (upstream DNS + reverse IP cache), "auto" (fallback to Fake-IP if local DNS fails)
 mode = "auto"
 fake_ip_v4_cidr = "198.18.0.0/15"
 fake_ip_v6_cidr = "fc00:dead::/48"
 fake_ip_ttl_secs = 15
-upstream_servers = ["1.1.1.1:53", "8.8.8.8:53"]
-exclusion_list = ["localhost", "*.local", "*.lan", "*.localdomain"]
+upstream_servers = [
+    "1.1.1.1:53",
+    "8.8.8.8:53",
+]
+exclusion_list = [
+    "localhost",
+    "*.local",
+    "*.lan",
+    "*.localdomain",
+]
 exclude_simple_hostnames = true
 auto_check_interval_secs = 30
 
@@ -38,15 +43,7 @@ auto_check_interval_secs = 30
 id = "local-socks5"
 protocol = "socks5"
 address = "127.0.0.1"
-port = 1080
-label = "Local SOCKS5"
-
-# Optional authentication (inline or via 0600 / Secret Service credential_ref):
-# [proxies.auth]
-# username = "user"
-# credential_ref = "local-socks5-cred"
-# Optional per-proxy SO_BINDTODEVICE override:
-# interface = "wg0"
+port = 7890
 
 [[proxies]]
 id = "corp-http"
@@ -55,7 +52,6 @@ address = "127.0.0.1"
 port = 8080
 label = "Corporate HTTP CONNECT"
 
-# Example chains: "simple" (multi-hop), "redundancy" (failover), "load_balancing" (weighted RR)
 [[chains]]
 id = "failover-main"
 label = "Primary SOCKS5 with HTTP Failover"
@@ -63,60 +59,169 @@ chain_type = "redundancy"
 connect_timeout_secs = 5
 recheck_interval_secs = 30
 fallback_direct = false
-members = [
-    { proxy_id = "local-socks5", enabled = true },
-    { proxy_id = "corp-http", enabled = true },
-]
+
+[[chains.members]]
+proxy_id = "local-socks5"
+enabled = true
+weight = 1
+
+[[chains.members]]
+proxy_id = "corp-http"
+enabled = true
+weight = 1
 
 [[chains]]
 id = "double-hop"
 label = "SOCKS5 -> Corporate HTTP"
 chain_type = "simple"
-members = [
-    { proxy_id = "local-socks5", enabled = true },
-    { proxy_id = "corp-http", enabled = true },
-]
+recheck_interval_secs = 30
+fallback_direct = false
 
-# Leading pure-CIDR Direct/Block rules are automatically offloaded to kernel eBPF LpmTrie!
+[[chains.members]]
+proxy_id = "local-socks5"
+enabled = true
+weight = 1
+
+[[chains.members]]
+proxy_id = "corp-http"
+enabled = true
+weight = 1
+
 [[rules]]
 name = "Private LAN Direct"
-target_hosts = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-action = { type = "direct" }
+enabled = true
+applications = []
+target_hosts = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+]
+target_ports = []
+protocols = []
+uids = []
+cgroups = []
+container_ids = []
 
-# Application-specific TCP rule using failover chain
+[rules.action]
+type = "direct"
+
 [[rules]]
-name = "Curl via Failover Chain"
-applications = ["curl", "/usr/bin/curl"]
-target_ports = ["80", "443"]
-protocols = ["tcp"]
-action = { type = "chain", chain_id = "failover-main" }
+name = "google"
+enabled = true
+applications = []
+target_hosts = ["*google*"]
+target_ports = []
+protocols = []
+uids = []
+cgroups = []
+container_ids = []
 
-# Domain rule matched via Fake-IP, local DNS cache, or TLS SNI / HTTP Host sniffing
+[rules.action]
+type = "proxy"
+proxy_id = "local-socks5"
+
 [[rules]]
 name = "GitHub via Local SOCKS5"
-target_hosts = ["github.com", "*.github.com"]
-action = { type = "proxy", proxy_id = "local-socks5" }
+enabled = true
+applications = []
+target_hosts = [
+    "github.com",
+    "*.github.com",
+]
+target_ports = []
+protocols = []
+uids = []
+cgroups = []
+container_ids = []
 
-# UDP rule (e.g. QUIC / HTTP3) routed via SOCKS5 UDP ASSOCIATE
+[rules.action]
+type = "proxy"
+proxy_id = "local-socks5"
+
 [[rules]]
 name = "Chrome QUIC via SOCKS5 UDP"
-applications = ["chrome", "chromium"]
+enabled = true
+applications = [
+    "chrome",
+    "chromium",
+]
+target_hosts = []
 target_ports = ["443"]
 protocols = ["udp"]
-action = { type = "proxy", proxy_id = "local-socks5" }
+uids = []
+cgroups = []
+container_ids = []
 
-# Container / Cgroup v2 / UID rule example
+[rules.action]
+type = "proxy"
+proxy_id = "local-socks5"
+
+[[rules]]
+name = "Curl via Failover Chain"
+enabled = true
+applications = [
+    "curl",
+    "/usr/bin/curl",
+]
+target_hosts = []
+target_ports = [
+    "80",
+    "443",
+]
+protocols = ["tcp"]
+uids = []
+cgroups = []
+container_ids = []
+
+[rules.action]
+type = "chain"
+chain_id = "failover-main"
+
 [[rules]]
 name = "Docker Containers Direct"
-cgroups = ["/system.slice/docker-*.scope", "*/libpod-*.scope"]
-# container_ids = ["deadbeef1234"]
-# uids = ["1000", "2000-2500"]
-action = { type = "direct" }
+enabled = true
+applications = []
+target_hosts = []
+target_ports = []
+protocols = []
+uids = []
+cgroups = [
+    "/system.slice/docker-*.scope",
+    "*/libpod-*.scope",
+]
+container_ids = []
+
+[rules.action]
+type = "direct"
 
 [[rules]]
 name = "Block Example Telemetry"
+enabled = true
+applications = []
 target_hosts = ["203.0.113.0/24"]
-action = { type = "block" }
+target_ports = []
+protocols = []
+uids = []
+cgroups = []
+container_ids = []
+
+[rules.action]
+type = "block"
+
+[[rules]]
+name = "Github"
+enabled = true
+applications = []
+target_hosts = ["*github*"]
+target_ports = []
+protocols = []
+uids = []
+cgroups = []
+container_ids = []
+
+[rules.action]
+type = "proxy"
+proxy_id = "local-socks5"
 
 [default_action]
 type = "direct"

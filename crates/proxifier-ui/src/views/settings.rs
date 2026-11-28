@@ -189,7 +189,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(lang.t(
-                            "流量接管与安全选项（对标 Proxifier 设置）",
+                            "流量接管与安全选项",
                             "Traffic Handling & Safety Options",
                         )),
                 )
