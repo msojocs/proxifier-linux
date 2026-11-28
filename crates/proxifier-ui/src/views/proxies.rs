@@ -6,9 +6,10 @@ use gpui_kit::{
     div, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
 };
 use proxifier_core::checker::ProxyCheckOptions;
+use proxifier_core::config::RuleAction;
 
 use crate::ipc_bridge::UiCommand;
-use crate::state::ActiveModal;
+use crate::state::{ActiveModal, NotificationKind};
 use crate::views::ProxifierApp;
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
@@ -54,6 +55,16 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .label(lang.t("+ 添加代理", "+ Add Proxy"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_proxy_editor(None, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("proxies-open-add-chain")
+                                .cursor_pointer()
+                                .small()
+                                .secondary()
+                                .label(lang.t("+ 添加代理链", "+ Add Chain"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_chain_editor(None, window, cx);
                                 })),
                         )
                         .child(
@@ -153,7 +164,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                                 .child(pid.clone()),
                                                         )
                                                         .child(
-                                                            Tag::info()
+                                                            Tag::color(ColorName::Blue)
                                                                 .xsmall()
                                                                 .child(format!("{:?}", p.protocol)),
                                                         )
@@ -273,6 +284,8 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .gap_2()
                                 .overflow_y_scrollbar()
                                 .children(chains.into_iter().enumerate().map(|(c_idx, chain)| {
+                                    let cid = chain.id.clone();
+                                    let cid_del = cid.clone();
                                     v_flex()
                                         .w_full()
                                         .flex_shrink_0()
@@ -285,6 +298,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             h_flex()
                                                 .justify_between()
                                                 .items_center()
+                                                .gap_2()
                                                 .child(
                                                     h_flex()
                                                         .gap_2()
@@ -293,24 +307,101 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                             div()
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .child(chain.id.clone()),
+                                                                .child(cid.clone()),
                                                         )
                                                         .child(
-                                                            Tag::primary().xsmall().child(
-                                                                format!("{:?}", chain.chain_type),
-                                                            ),
+                                                            Tag::color(ColorName::Blue)
+                                                                .xsmall()
+                                                                .child(format!(
+                                                                    "{:?}",
+                                                                    chain.chain_type
+                                                                )),
                                                         ),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "recheck={}s fallback_direct={}",
-                                                            chain.recheck_interval_secs,
-                                                            chain.fallback_direct
-                                                        )),
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("edit-chain-{cid}"),
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label(lang.t("编辑", "Edit"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_chain_editor(
+                                                                        Some(c_idx),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("del-chain-{cid}"),
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .xsmall()
+                                                            .danger()
+                                                            .label(lang.t("删", "Del"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let in_use = this
+                                                                        .state
+                                                                        .profile
+                                                                        .as_ref()
+                                                                        .is_some_and(|prof| {
+                                                                            matches!(
+                                                                                &prof.default_action,
+                                                                                RuleAction::Chain { chain_id } if chain_id == &cid_del
+                                                                            ) || prof.rules.iter().any(|r| {
+                                                                                matches!(
+                                                                                    &r.action,
+                                                                                    RuleAction::Chain { chain_id } if chain_id == &cid_del
+                                                                                )
+                                                                            })
+                                                                        });
+                                                                    if in_use {
+                                                                        this.state.push_notification(
+                                                                            NotificationKind::Error,
+                                                                            this.lang.t(
+                                                                                "该代理链正被规则引用，请先修改相关规则",
+                                                                                "This chain is referenced by a rule; update the rule first",
+                                                                            ),
+                                                                        );
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
+                                                                    this.save_profile_mutation(
+                                                                        |prof| {
+                                                                            prof.chains.retain(
+                                                                                |x| x.id != cid_del,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
                                                 ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "recheck={}s  fallback_direct={}{}",
+                                                    chain.recheck_interval_secs,
+                                                    chain.fallback_direct,
+                                                    chain
+                                                        .connect_timeout_secs
+                                                        .map(|t| format!("  timeout={t}s"))
+                                                        .unwrap_or_default()
+                                                )),
                                         )
                                         .child(h_flex().gap_1().flex_wrap().children(
                                             chain.members.into_iter().enumerate().map(

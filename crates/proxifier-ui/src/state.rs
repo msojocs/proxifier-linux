@@ -35,6 +35,8 @@ pub enum ActiveModal {
     ImportPpx,
     /// Add a new proxy (`None`) or edit an existing proxy at `Some(index)`.
     ProxyEditor(Option<usize>),
+    /// Add a new proxy chain (`None`) or edit an existing chain at `Some(index)`.
+    ChainEditor(Option<usize>),
     /// Proxy Checker diagnostics modal.
     ProxyChecker,
 }

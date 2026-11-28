@@ -2,6 +2,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::Select;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -11,7 +12,8 @@ use gpui_kit::{
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{
-    ProxyAuthConfig, ProxyProtocol, ProxyServerConfig, RuleAction, RuleConfig, RuleProtocol,
+    ProxyAuthConfig, ProxyChainConfig, ProxyChainMember, ProxyChainType, ProxyProtocol,
+    ProxyServerConfig, RuleAction, RuleConfig, RuleProtocol,
 };
 use proxifier_core::ppx::import_ppx_file;
 
@@ -25,15 +27,6 @@ fn split_semicolon(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn next_protocol(p: ProxyProtocol) -> ProxyProtocol {
-    match p {
-        ProxyProtocol::Socks5 => ProxyProtocol::HttpConnect,
-        ProxyProtocol::HttpConnect => ProxyProtocol::Socks4a,
-        ProxyProtocol::Socks4a => ProxyProtocol::Socks4,
-        ProxyProtocol::Socks4 => ProxyProtocol::Socks5,
-    }
 }
 
 fn format_action(action: &RuleAction) -> String {
@@ -81,6 +74,15 @@ pub fn render_overlay(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) ->
             },
             560.0,
             render_proxy_editor_body(app, edit_idx, cx).into_any_element(),
+        ),
+        ActiveModal::ChainEditor(edit_idx) => (
+            if edit_idx.is_some() {
+                lang.t("编辑代理链", "Edit Proxy Chain").to_string()
+            } else {
+                lang.t("新建代理链", "Add Proxy Chain").to_string()
+            },
+            620.0,
+            render_chain_editor_body(app, edit_idx, cx).into_any_element(),
         ),
         ActiveModal::ProxyChecker => (
             lang.t("代理连通性诊断 (Proxy Checker)", "Proxy Checker Diagnostics")
@@ -468,18 +470,9 @@ fn render_rule_simulator_body(
                 .child(div().w(px(120.0)).child(Input::new(&app.sim_uid).small()))
                 .child(div().flex_1().child(Input::new(&app.sim_cgroup).small()))
                 .child(
-                    Button::new("modal-sim-proto")
-                        .cursor_pointer()
-                        .small()
-                        .outline()
-                        .label(format!("{:?}", app.sim_proto).to_uppercase())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sim_proto = match this.sim_proto {
-                                RuleProtocol::Tcp => RuleProtocol::Udp,
-                                RuleProtocol::Udp => RuleProtocol::Tcp,
-                            };
-                            cx.notify();
-                        })),
+                    div()
+                        .w(px(90.0))
+                        .child(Select::new(&app.sim_proto_select).small()),
                 ),
         )
         .children(app.state.simulation.as_ref().map(|sim| {
@@ -554,12 +547,21 @@ fn render_rule_simulator_body(
                                         Some(host_val.trim().to_string()),
                                     )
                                 };
+                            let protocol = match this
+                                .sim_proto_select
+                                .read(cx)
+                                .selected_value()
+                                .map(|v| v.as_ref())
+                            {
+                                Some("UDP") => RuleProtocol::Udp,
+                                _ => RuleProtocol::Tcp,
+                            };
                             this.bridge.send(UiCommand::SimulateRule {
                                 app: app_name,
                                 dst_ip,
                                 dst_host,
                                 dst_port: port,
-                                protocol: this.sim_proto,
+                                protocol,
                                 uid: uid_val,
                                 cgroup_path,
                             });
@@ -690,15 +692,9 @@ fn render_proxy_editor_body(
                         .child(lang.t("代理协议:", "Protocol:")),
                 )
                 .child(
-                    Button::new("modal-proxy-proto")
-                        .cursor_pointer()
-                        .small()
-                        .secondary()
-                        .label(format!("{:?}", app.new_proxy_proto))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_proxy_proto = next_protocol(this.new_proxy_proto);
-                            cx.notify();
-                        })),
+                    div()
+                        .w(px(180.0))
+                        .child(Select::new(&app.new_proxy_proto_select).small()),
                 ),
         )
         .child(
@@ -801,9 +797,20 @@ fn render_proxy_editor_body(
                                 password: String::new(),
                                 credential_ref: Some(cred_raw),
                             });
+                            let protocol = match this
+                                .new_proxy_proto_select
+                                .read(cx)
+                                .selected_value()
+                                .map(|v| v.as_ref())
+                            {
+                                Some("HttpConnect") => ProxyProtocol::HttpConnect,
+                                Some("Socks4a") => ProxyProtocol::Socks4a,
+                                Some("Socks4") => ProxyProtocol::Socks4,
+                                _ => ProxyProtocol::Socks5,
+                            };
                             let cfg = ProxyServerConfig {
                                 id,
-                                protocol: this.new_proxy_proto,
+                                protocol,
                                 address: addr,
                                 port,
                                 auth,
@@ -817,6 +824,431 @@ fn render_proxy_editor_body(
                                     p.proxies[idx] = cfg;
                                 } else {
                                     p.proxies.push(cfg);
+                                }
+                            });
+                            this.active_modal = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
+fn render_chain_editor_body(
+    app: &mut ProxifierApp,
+    edit_idx: Option<usize>,
+    cx: &mut Context<ProxifierApp>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let lang = app.lang;
+    let available_proxies: Vec<String> = app
+        .state
+        .profile
+        .as_ref()
+        .map(|p| p.proxies.iter().map(|x| x.id.clone()).collect())
+        .unwrap_or_default();
+    let members = app.new_chain_members.clone();
+    let member_count = members.len();
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t("代理链 ID:", "Chain ID:")),
+                )
+                .child(div().flex_1().child(Input::new(&app.new_chain_id).small())),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t("调度策略:", "Chain Type:")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Select::new(&app.new_chain_type_select).small()),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t("重试间隔 / 超时 (s):", "Recheck / Timeout (s):")),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .child(Input::new(&app.new_chain_recheck_secs).small()),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .child(Input::new(&app.new_chain_timeout_secs).small()),
+                )
+                .child(
+                    Switch::new("modal-chain-fallback-direct")
+                        .cursor_pointer()
+                        .checked(app.new_chain_fallback_direct)
+                        .label(lang.t("全故障回退直连", "Fallback Direct"))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.new_chain_fallback_direct = *checked;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!(
+                            "{} ({member_count})",
+                            lang.t("链成员节点（按顺序生效）", "Chain Members (in order)")
+                        )),
+                )
+                .when(members.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(lang.t(
+                                "尚未添加节点，请从下方可用代理点击添加。",
+                                "No members yet — click an available proxy below to add.",
+                            )),
+                    )
+                })
+                .children(members.into_iter().enumerate().map(|(m_idx, m)| {
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(theme.secondary.opacity(0.6))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("#{}", m_idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(m.proxy_id.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-w-dec-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label("-")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(mem) = this.new_chain_members.get_mut(m_idx) {
+                                            mem.weight = mem.weight.saturating_sub(1).max(1);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .px_1()
+                                        .child(format!("w={}", m.weight)),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-w-inc-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label("+")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(mem) = this.new_chain_members.get_mut(m_idx) {
+                                            mem.weight = mem.weight.saturating_add(1).min(100);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-up-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label("↑")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if m_idx > 0 && m_idx < this.new_chain_members.len() {
+                                            this.new_chain_members.swap(m_idx - 1, m_idx);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-down-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label("↓")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if m_idx + 1 < this.new_chain_members.len() {
+                                            this.new_chain_members.swap(m_idx, m_idx + 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-en-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .with_variant(if m.enabled {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Ghost
+                                    })
+                                    .label(if m.enabled {
+                                        lang.t("启用", "ON")
+                                    } else {
+                                        lang.t("停用", "OFF")
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(mem) = this.new_chain_members.get_mut(m_idx) {
+                                            mem.enabled = !mem.enabled;
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "chain-ed-rm-{m_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .danger()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if m_idx < this.new_chain_members.len() {
+                                            this.new_chain_members.remove(m_idx);
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
+                        )
+                })),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t("点击添加可用代理节点:", "Click to add proxy server:")),
+                )
+                .child(if available_proxies.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.t(
+                            "请先在左侧添加至少一个代理服务器。",
+                            "Add at least one proxy server first.",
+                        ))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(available_proxies.into_iter().enumerate().map(|(i, pid)| {
+                            let pid_add = pid.clone();
+                            Button::new(SharedString::from(format!("chain-add-proxy-{i}-{pid}")))
+                                .cursor_pointer()
+                                .xsmall()
+                                .outline()
+                                .label(format!("+ {pid}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.new_chain_members.push(ProxyChainMember {
+                                        proxy_id: pid_add.clone(),
+                                        enabled: true,
+                                        weight: 1,
+                                    });
+                                    cx.notify();
+                                }))
+                        }))
+                        .into_any_element()
+                }),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("modal-chain-cancel")
+                        .cursor_pointer()
+                        .small()
+                        .outline()
+                        .label(lang.t("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_modal = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("modal-chain-save")
+                        .cursor_pointer()
+                        .small()
+                        .primary()
+                        .label(if edit_idx.is_some() {
+                            lang.t("保存代理链", "Save Chain")
+                        } else {
+                            lang.t("创建代理链", "Add Chain")
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = this.new_chain_id.read(cx).value().trim().to_string();
+                            if id.is_empty() {
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t("请填写代理链 ID", "Chain ID is required"),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if this.new_chain_members.is_empty() {
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t(
+                                        "代理链至少需要包含 1 个代理节点",
+                                        "Chain must contain at least one proxy member",
+                                    ),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            let duplicate = this.state.profile.as_ref().is_some_and(|p| {
+                                p.chains
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(i, c)| Some(i) != edit_idx && c.id == id)
+                            });
+                            if duplicate {
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t("代理链 ID 已存在", "Chain ID already exists"),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            let recheck_interval_secs: u64 = this
+                                .new_chain_recheck_secs
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse()
+                                .unwrap_or(30);
+                            let timeout_raw = this
+                                .new_chain_timeout_secs
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            let connect_timeout_secs = if timeout_raw.is_empty() {
+                                None
+                            } else {
+                                timeout_raw.parse::<u64>().ok().filter(|&v| v > 0)
+                            };
+
+                            let chain_type = match this
+                                .new_chain_type_select
+                                .read(cx)
+                                .selected_value()
+                                .map(|v| v.as_ref())
+                            {
+                                Some(s) if s.starts_with("Redundancy") => {
+                                    ProxyChainType::Redundancy
+                                }
+                                Some(s) if s.starts_with("LoadBalancing") => {
+                                    ProxyChainType::LoadBalancing
+                                }
+                                _ => ProxyChainType::Simple,
+                            };
+
+                            let cfg = ProxyChainConfig {
+                                id: id.clone(),
+                                label: None,
+                                chain_type,
+                                members: this.new_chain_members.clone(),
+                                connect_timeout_secs,
+                                recheck_interval_secs,
+                                fallback_direct: this.new_chain_fallback_direct,
+                            };
+
+                            this.save_profile_mutation(|p| {
+                                if let Some(idx) = edit_idx
+                                    && idx < p.chains.len()
+                                {
+                                    let old_id = p.chains[idx].id.clone();
+                                    p.chains[idx] = cfg;
+                                    if old_id != id {
+                                        if let RuleAction::Chain { ref mut chain_id } =
+                                            p.default_action
+                                            && *chain_id == old_id
+                                        {
+                                            *chain_id = id.clone();
+                                        }
+                                        for rule in &mut p.rules {
+                                            if let RuleAction::Chain { ref mut chain_id } =
+                                                rule.action
+                                                && *chain_id == old_id
+                                            {
+                                                *chain_id = id.clone();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    p.chains.push(cfg);
                                 }
                             });
                             this.active_modal = None;

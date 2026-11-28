@@ -25,7 +25,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
-use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol};
+use proxifier_core::config::{
+    ProxyChainMember, ProxyChainType, ProxyProtocol, RuleAction, RuleConfig,
+};
 
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
@@ -70,7 +72,7 @@ pub struct ProxifierApp {
     pub sim_port: Entity<InputState>,
     pub sim_uid: Entity<InputState>,
     pub sim_cgroup: Entity<InputState>,
-    pub sim_proto: RuleProtocol,
+    pub sim_proto_select: Entity<SelectState<SearchableVec<SharedString>>>,
 
     pub new_rule_name: Entity<InputState>,
     pub new_rule_apps: Entity<InputState>,
@@ -94,7 +96,15 @@ pub struct ProxifierApp {
     pub new_proxy_port: Entity<InputState>,
     pub new_proxy_iface: Entity<InputState>,
     pub new_proxy_cred_ref: Entity<InputState>,
-    pub new_proxy_proto: ProxyProtocol,
+    pub new_proxy_proto_select: Entity<SelectState<SearchableVec<SharedString>>>,
+
+    // Proxy chain editor inputs
+    pub new_chain_id: Entity<InputState>,
+    pub new_chain_recheck_secs: Entity<InputState>,
+    pub new_chain_timeout_secs: Entity<InputState>,
+    pub new_chain_type_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub new_chain_fallback_direct: bool,
+    pub new_chain_members: Vec<ProxyChainMember>,
 
     // Logs filter, verbosity, font size, selection & scroll handles
     pub log_level_filter: Option<String>,
@@ -139,6 +149,11 @@ impl ProxifierApp {
         let sim_port = cx.new(|cx| InputState::new(window, cx).placeholder("port (443)"));
         let sim_uid = cx.new(|cx| InputState::new(window, cx).placeholder("uid (opt)"));
         let sim_cgroup = cx.new(|cx| InputState::new(window, cx).placeholder("cgroup path (opt)"));
+        let sim_proto_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> =
+                vec![SharedString::from("TCP"), SharedString::from("UDP")].into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
 
         let new_rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Rule name"));
         let new_rule_apps =
@@ -193,6 +208,38 @@ impl ProxifierApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("NIC (e.g. eth0, opt)"));
         let new_proxy_cred_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
+        let new_proxy_proto_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> = vec![
+                SharedString::from("Socks5"),
+                SharedString::from("HttpConnect"),
+                SharedString::from("Socks4a"),
+                SharedString::from("Socks4"),
+            ]
+            .into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
+
+        let new_chain_id = cx.new(|cx| InputState::new(window, cx).placeholder("Chain ID"));
+        let new_chain_recheck_secs = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("30")
+                .default_value("30")
+        });
+        let new_chain_timeout_secs =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default (opt)"));
+        let new_chain_type_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> = vec![
+                SharedString::from(initial_lang.t("Simple (顺序多跳)", "Simple (Multi-hop)")),
+                SharedString::from(
+                    initial_lang.t("Redundancy (主备故障转移)", "Redundancy (Failover)"),
+                ),
+                SharedString::from(
+                    initial_lang.t("LoadBalancing (加权负载均衡)", "LoadBalancing (Weighted)"),
+                ),
+            ]
+            .into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
 
         // With a tray, close the native window so it also leaves the taskbar. The
         // application-level restore task reopens it while the daemon keeps running.
@@ -281,7 +328,7 @@ impl ProxifierApp {
             sim_port,
             sim_uid,
             sim_cgroup,
-            sim_proto: RuleProtocol::Tcp,
+            sim_proto_select,
             new_rule_name,
             new_rule_apps,
             new_rule_hosts,
@@ -302,7 +349,13 @@ impl ProxifierApp {
             new_proxy_port,
             new_proxy_iface,
             new_proxy_cred_ref,
-            new_proxy_proto: ProxyProtocol::Socks5,
+            new_proxy_proto_select,
+            new_chain_id,
+            new_chain_recheck_secs,
+            new_chain_timeout_secs,
+            new_chain_type_select,
+            new_chain_fallback_direct: false,
+            new_chain_members: Vec::new(),
             log_level_filter: None,
             log_verbosity: LogVerbosity::Normal,
             log_font_size: LogFontSize::Medium,
@@ -600,7 +653,15 @@ impl ProxifierApp {
                 .unwrap_or_default();
             self.new_proxy_cred_ref
                 .update(cx, |s, cx| s.set_value(cred_ref, window, cx));
-            self.new_proxy_proto = proxy.protocol;
+            let proto_idx = match proxy.protocol {
+                ProxyProtocol::Socks5 => 0,
+                ProxyProtocol::HttpConnect => 1,
+                ProxyProtocol::Socks4a => 2,
+                ProxyProtocol::Socks4 => 3,
+            };
+            self.new_proxy_proto_select.update(cx, |s, cx| {
+                s.set_selected_index(Some(IndexPath::default().row(proto_idx)), window, cx);
+            });
         } else {
             self.new_proxy_id
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -612,9 +673,92 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_proxy_cred_ref
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.new_proxy_proto = ProxyProtocol::Socks5;
+            self.new_proxy_proto_select.update(cx, |s, cx| {
+                s.set_selected_index(Some(IndexPath::default().row(0)), window, cx);
+            });
         }
         self.active_modal = Some(ActiveModal::ProxyEditor(edit_idx));
+        cx.notify();
+    }
+
+    pub fn open_chain_editor(
+        &mut self,
+        edit_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chain_type_items = SearchableVec::new(vec![
+            SharedString::from(self.lang.t("Simple (顺序多跳)", "Simple (Multi-hop)")),
+            SharedString::from(
+                self.lang
+                    .t("Redundancy (主备故障转移)", "Redundancy (Failover)"),
+            ),
+            SharedString::from(
+                self.lang
+                    .t("LoadBalancing (加权负载均衡)", "LoadBalancing (Weighted)"),
+            ),
+        ]);
+        if let Some(idx) = edit_idx
+            && let Some(chain) = self
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.chains.get(idx))
+                .cloned()
+        {
+            self.new_chain_id
+                .update(cx, |s, cx| s.set_value(chain.id, window, cx));
+            self.new_chain_recheck_secs.update(cx, |s, cx| {
+                s.set_value(chain.recheck_interval_secs.to_string(), window, cx)
+            });
+            self.new_chain_timeout_secs.update(cx, |s, cx| {
+                s.set_value(
+                    chain
+                        .connect_timeout_secs
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                )
+            });
+            let type_idx = match chain.chain_type {
+                ProxyChainType::Simple => 0,
+                ProxyChainType::Redundancy => 1,
+                ProxyChainType::LoadBalancing => 2,
+            };
+            self.new_chain_type_select.update(cx, |s, cx| {
+                s.set_items(chain_type_items, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(type_idx)), window, cx);
+            });
+            self.new_chain_fallback_direct = chain.fallback_direct;
+            self.new_chain_members = chain.members;
+        } else {
+            self.new_chain_id
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_chain_recheck_secs
+                .update(cx, |s, cx| s.set_value("30", window, cx));
+            self.new_chain_timeout_secs
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.new_chain_type_select.update(cx, |s, cx| {
+                s.set_items(chain_type_items, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(0)), window, cx);
+            });
+            self.new_chain_fallback_direct = false;
+            self.new_chain_members = self
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.proxies.first())
+                .map(|first| {
+                    vec![ProxyChainMember {
+                        proxy_id: first.id.clone(),
+                        enabled: true,
+                        weight: 1,
+                    }]
+                })
+                .unwrap_or_default();
+        }
+        self.active_modal = Some(ActiveModal::ChainEditor(edit_idx));
         cx.notify();
     }
 
