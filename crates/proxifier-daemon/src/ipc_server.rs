@@ -24,6 +24,8 @@ pub fn bind_ipc_listener(socket_path: &Path) -> Result<BoundIpcListener> {
         std::fs::create_dir_all(parent).with_context(|| {
             format!("failed to create IPC socket directory {}", parent.display())
         })?;
+        // Ensure invoking desktop user can traverse `/run/proxifier`.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
     }
 
     if socket_path.exists() {
@@ -33,7 +35,17 @@ pub fn bind_ipc_listener(socket_path: &Path) -> Result<BoundIpcListener> {
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind IPC Unix socket at {}", socket_path.display()))?;
 
-    // Allow owner & group (e.g. `proxifier` group) read/write access.
+    // If launched via Polkit (`pkexec`), grant socket access to the authenticated invoking user.
+    if let Some(pkexec_uid) = invoking_pkexec_uid() {
+        let gid = lookup_primary_gid_by_uid(pkexec_uid).unwrap_or(pkexec_uid);
+        if let Ok(c_path) = std::ffi::CString::new(socket_path.to_string_lossy().as_bytes()) {
+            unsafe {
+                let _ = libc::chown(c_path.as_ptr(), pkexec_uid, gid);
+            }
+        }
+    }
+
+    // Allow owner & group (e.g. `proxifier` group or PKEXEC_UID user) read/write access.
     let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660));
     info!(socket = %socket_path.display(), "IPC Unix socket listener bound");
 
@@ -141,7 +153,8 @@ fn is_mutating_request(req: &IpcRequest) -> bool {
 }
 
 /// Validates local Unix peer credentials (`SO_PEERCRED`):
-/// allows `root` (uid 0), the daemon's own effective UID, or members of `allowed_group`.
+/// allows `root` (uid 0), the daemon's own effective UID, the Polkit-authenticated
+/// `PKEXEC_UID` invoking user, or members of `allowed_group`.
 pub fn is_peer_authorized(peer_uid: u32, peer_gid: u32, allowed_group: Option<&str>) -> bool {
     if peer_uid == 0 {
         return true;
@@ -150,10 +163,32 @@ pub fn is_peer_authorized(peer_uid: u32, peer_gid: u32, allowed_group: Option<&s
     if peer_uid == daemon_euid {
         return true;
     }
+    if invoking_pkexec_uid() == Some(peer_uid) {
+        return true;
+    }
     let Some(group_name) = allowed_group.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     is_uid_or_gid_in_group(peer_uid, peer_gid, group_name)
+}
+
+fn invoking_pkexec_uid() -> Option<u32> {
+    std::env::var("PKEXEC_UID").ok()?.trim().parse::<u32>().ok()
+}
+
+fn lookup_primary_gid_by_uid(uid: u32) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut parts = line.split(':');
+        let _name = parts.next()?;
+        let _pw = parts.next()?;
+        let entry_uid = parts.next()?.parse::<u32>().ok()?;
+        let entry_gid = parts.next()?.parse::<u32>().ok()?;
+        if entry_uid == uid {
+            return Some(entry_gid);
+        }
+    }
+    None
 }
 
 fn is_uid_or_gid_in_group(uid: u32, gid: u32, group_name: &str) -> bool {

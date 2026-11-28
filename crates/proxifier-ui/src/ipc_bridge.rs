@@ -238,22 +238,28 @@ async fn subscription_loop(
     }
 }
 
+fn canonical_if_file(p: PathBuf) -> Option<PathBuf> {
+    if p.is_file() {
+        Some(std::fs::canonicalize(&p).unwrap_or(p))
+    } else {
+        None
+    }
+}
+
 fn find_proxifierd_binary() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
+        && let Some(p) = canonical_if_file(dir.join("proxifierd"))
     {
-        let sibling = dir.join("proxifierd");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
+        return Some(p);
     }
     for candidate in [
         PathBuf::from("target/debug/proxifierd"),
         PathBuf::from("target/release/proxifierd"),
         PathBuf::from("/usr/bin/proxifierd"),
     ] {
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(p) = canonical_if_file(candidate) {
+            return Some(p);
         }
     }
     None
@@ -264,17 +270,15 @@ fn find_default_config() -> Option<PathBuf> {
         PathBuf::from("config.example.toml"),
         PathBuf::from("/etc/proxifier/config.toml"),
     ] {
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(p) = canonical_if_file(candidate) {
+            return Some(p);
         }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+        && let Some(p) = canonical_if_file(root.join("config.example.toml"))
     {
-        let cfg = root.join("config.example.toml");
-        if cfg.is_file() {
-            return Some(cfg);
-        }
+        return Some(p);
     }
     None
 }
@@ -284,17 +288,16 @@ fn find_ebpf_object() -> Option<PathBuf> {
         PathBuf::from("target/bpfel-unknown-none/release/proxifier-ebpf"),
         PathBuf::from("/usr/lib/proxifier/proxifier-ebpf"),
     ] {
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(p) = canonical_if_file(candidate) {
+            return Some(p);
         }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(target_dir) = exe.parent().and_then(|p| p.parent())
+        && let Some(p) =
+            canonical_if_file(target_dir.join("bpfel-unknown-none/release/proxifier-ebpf"))
     {
-        let obj = target_dir.join("bpfel-unknown-none/release/proxifier-ebpf");
-        if obj.is_file() {
-            return Some(obj);
-        }
+        return Some(p);
     }
     None
 }
@@ -436,6 +439,15 @@ async fn launch_daemon(
         "正在弹出管理员授权窗口 (pkexec) 启动完整 eBPF 守护进程...".into(),
     ));
 
+    let log_path = PathBuf::from("/tmp/proxifierd-pkexec.log");
+    let log_file = std::fs::File::create(&log_path).ok();
+    let stdout_cfg = log_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let stderr_cfg = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+
     let spawn_res = Command::new("pkexec")
         .arg(&bin)
         .arg("--config")
@@ -445,22 +457,49 @@ async fn launch_daemon(
         .arg("--ipc-socket")
         .arg(&target_socket)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
         .spawn();
 
     match spawn_res {
-        Ok(_child) => {
+        Ok(mut child) => {
             let _ = tx.send(BridgeUpdate::SocketChanged(
                 target_socket.display().to_string(),
             ));
-            let _ = sock_tx.send(target_socket);
+            let _ = sock_tx.send(target_socket.clone());
+
+            // Reap the child in background and surface any startup error from the log file.
+            tokio::task::spawn_blocking(move || {
+                if let Ok(status) = child.wait()
+                    && !status.success()
+                {
+                    let detail = std::fs::read_to_string(&log_path)
+                        .ok()
+                        .map(|s| {
+                            s.lines()
+                                .rev()
+                                .take(3)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("exit={status}"));
+                    let _ = tx.send(BridgeUpdate::Error(format!(
+                        "proxifierd 启动退出 ({status}): {detail}（完整日志: {}）",
+                        log_path.display()
+                    )));
+                }
+            });
         }
         Err(err) => {
             let _ = tx.send(BridgeUpdate::Error(format!(
-                "无法调用 pkexec ({err})；请先使用「本地预览模式」或在终端执行 `sudo {} --config {} --ipc-socket {}`",
+                "无法调用 pkexec ({err})；请先使用「本地预览模式」或在终端执行 `sudo {} --config {} --ebpf-path {} --ipc-socket {}`",
                 bin.display(),
                 cfg.display(),
+                ebpf.display(),
                 target_socket.display()
             )));
         }
