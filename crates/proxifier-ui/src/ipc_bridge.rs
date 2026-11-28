@@ -1,5 +1,6 @@
-use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use proxifier_core::chain::ProxyHealthSnapshot;
@@ -10,12 +11,17 @@ use proxifier_ipc::{
     ConnectionSnapshot, DaemonEvent, DaemonStatus, IpcClient, IpcRequest, IpcResponse, LogEntry,
     TrafficSample,
 };
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 /// Commands sent from the GPUI UI thread (or system tray) to the background Tokio IPC bridge.
 #[derive(Debug)]
 pub enum UiCommand {
     RefreshAll,
+    SwitchSocket(PathBuf),
+    StartDaemon {
+        dry_run: bool,
+        target_socket: PathBuf,
+    },
     SetEnabled(bool),
     SetLeakPrevention(bool),
     ReloadProfile,
@@ -45,6 +51,7 @@ pub enum UiCommand {
 pub enum BridgeUpdate {
     Connected,
     Disconnected(String),
+    SocketChanged(String),
     FullSnapshot {
         status: DaemonStatus,
         profile: Box<ProfileConfig>,
@@ -95,20 +102,64 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                 .expect("failed to build Tokio runtime for IPC bridge");
 
             rt.block_on(async move {
-                // Spawn continuous event subscription task with auto-reconnect.
-                let sub_sock = socket_path.clone();
+                // Auto-discover `/tmp/proxifier.sock` if default `/run/proxifier/daemon.sock` is absent.
+                let initial_sock = if !socket_path.exists()
+                    && socket_path == Path::new("/run/proxifier/daemon.sock")
+                    && Path::new("/tmp/proxifier.sock").exists()
+                {
+                    let alt = PathBuf::from("/tmp/proxifier.sock");
+                    let _ = upd_tx.send(BridgeUpdate::SocketChanged(alt.display().to_string()));
+                    alt
+                } else {
+                    socket_path
+                };
+
+                let (sock_tx, sock_rx) = watch::channel(initial_sock);
+                let managed_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+
+                // Spawn continuous event subscription task with auto-reconnect & live socket switching.
+                let sub_rx = sock_rx.clone();
                 let sub_tx = upd_tx.clone();
                 tokio::spawn(async move {
-                    subscription_loop(sub_sock, sub_tx).await;
+                    subscription_loop(sub_rx, sub_tx).await;
                 });
 
                 // Command execution loop.
                 while let Some(cmd) = cmd_rx.recv().await {
-                    let sock = socket_path.clone();
-                    let tx = upd_tx.clone();
-                    tokio::spawn(async move {
-                        execute_command(sock, cmd, tx).await;
-                    });
+                    match cmd {
+                        UiCommand::SwitchSocket(new_path) => {
+                            let _ = upd_tx
+                                .send(BridgeUpdate::SocketChanged(new_path.display().to_string()));
+                            let _ = sock_tx.send(new_path);
+                        }
+                        UiCommand::StartDaemon {
+                            dry_run,
+                            target_socket,
+                        } => {
+                            let tx = upd_tx.clone();
+                            let sock_tx_clone = sock_tx.clone();
+                            let child_slot = Arc::clone(&managed_child);
+                            tokio::spawn(async move {
+                                launch_daemon(dry_run, target_socket, sock_tx_clone, child_slot, tx)
+                                    .await;
+                            });
+                        }
+                        other => {
+                            let sock = sock_rx.borrow().clone();
+                            let tx = upd_tx.clone();
+                            tokio::spawn(async move {
+                                execute_command(sock, other, tx).await;
+                            });
+                        }
+                    }
+                }
+
+                // Terminate any locally spawned dry-run daemon on exit.
+                if let Ok(mut guard) = managed_child.lock()
+                    && let Some(mut child) = guard.take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
             });
         })
@@ -117,8 +168,12 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
     (IpcBridgeHandle { cmd_tx }, upd_rx)
 }
 
-async fn subscription_loop(socket_path: PathBuf, tx: std_mpsc::Sender<BridgeUpdate>) {
+async fn subscription_loop(
+    mut sock_rx: watch::Receiver<PathBuf>,
+    tx: std_mpsc::Sender<BridgeUpdate>,
+) {
     loop {
+        let socket_path = sock_rx.borrow_and_update().clone();
         match fetch_full_snapshot(&socket_path).await {
             Ok(snapshot) => {
                 let _ = tx.send(BridgeUpdate::Connected);
@@ -126,7 +181,10 @@ async fn subscription_loop(socket_path: PathBuf, tx: std_mpsc::Sender<BridgeUpda
             }
             Err(err) => {
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = sock_rx.changed() => {}
+                }
                 continue;
             }
         }
@@ -135,20 +193,34 @@ async fn subscription_loop(socket_path: PathBuf, tx: std_mpsc::Sender<BridgeUpda
         match IpcClient::connect(&socket_path).await {
             Ok(client) => match client.subscribe().await {
                 Ok(mut stream) => {
-                    while let Ok(ev) = stream.next_event().await {
-                        let is_reload = matches!(ev, DaemonEvent::ProfileReloaded { .. });
-                        if tx.send(BridgeUpdate::Event(ev)).is_err() {
-                            return;
-                        }
-                        if is_reload
-                            && let Ok(snap) = fetch_full_snapshot(&socket_path).await
-                        {
-                            let _ = tx.send(snap);
+                    loop {
+                        tokio::select! {
+                            ev_res = stream.next_event() => {
+                                match ev_res {
+                                    Ok(ev) => {
+                                        let is_reload = matches!(ev, DaemonEvent::ProfileReloaded { .. });
+                                        if tx.send(BridgeUpdate::Event(ev)).is_err() {
+                                            return;
+                                        }
+                                        if is_reload
+                                            && let Ok(snap) = fetch_full_snapshot(&socket_path).await
+                                        {
+                                            let _ = tx.send(snap);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = tx.send(BridgeUpdate::Disconnected(
+                                            "event stream closed by daemon".into(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = sock_rx.changed() => {
+                                break;
+                            }
                         }
                     }
-                    let _ = tx.send(BridgeUpdate::Disconnected(
-                        "event stream closed by daemon".into(),
-                    ));
                 }
                 Err(err) => {
                     let _ = tx.send(BridgeUpdate::Disconnected(err.to_string()));
@@ -159,7 +231,239 @@ async fn subscription_loop(socket_path: PathBuf, tx: std_mpsc::Sender<BridgeUpda
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = sock_rx.changed() => {}
+        }
+    }
+}
+
+fn find_proxifierd_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("proxifierd");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    for candidate in [
+        PathBuf::from("target/debug/proxifierd"),
+        PathBuf::from("target/release/proxifierd"),
+        PathBuf::from("/usr/bin/proxifierd"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_default_config() -> Option<PathBuf> {
+    for candidate in [
+        PathBuf::from("config.example.toml"),
+        PathBuf::from("/etc/proxifier/config.toml"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+    {
+        let cfg = root.join("config.example.toml");
+        if cfg.is_file() {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+fn find_ebpf_object() -> Option<PathBuf> {
+    for candidate in [
+        PathBuf::from("target/bpfel-unknown-none/release/proxifier-ebpf"),
+        PathBuf::from("/usr/lib/proxifier/proxifier-ebpf"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(target_dir) = exe.parent().and_then(|p| p.parent())
+    {
+        let obj = target_dir.join("bpfel-unknown-none/release/proxifier-ebpf");
+        if obj.is_file() {
+            return Some(obj);
+        }
+    }
+    None
+}
+
+async fn launch_daemon(
+    dry_run: bool,
+    target_socket: PathBuf,
+    sock_tx: watch::Sender<PathBuf>,
+    managed_child: Arc<Mutex<Option<Child>>>,
+    tx: std_mpsc::Sender<BridgeUpdate>,
+) {
+    if dry_run {
+        let Some(bin) = find_proxifierd_binary() else {
+            let _ = tx.send(BridgeUpdate::Error(
+                "未找到 proxifierd 可执行文件，请先运行 `cargo build --workspace`".into(),
+            ));
+            return;
+        };
+        let Some(cfg) = find_default_config() else {
+            let _ = tx.send(BridgeUpdate::Error(
+                "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+            ));
+            return;
+        };
+
+        let _ = tx.send(BridgeUpdate::Ack(format!(
+            "正在启动本地预览守护进程 ({})...",
+            target_socket.display()
+        )));
+
+        // Terminate any previously managed dry-run child before spawning a fresh one.
+        if let Ok(mut guard) = managed_child.lock()
+            && let Some(mut old) = guard.take()
+        {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+
+        let spawn_res = Command::new(&bin)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--dry-run")
+            .arg("--ipc-socket")
+            .arg(&target_socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        match spawn_res {
+            Ok(child) => {
+                if let Ok(mut guard) = managed_child.lock() {
+                    *guard = Some(child);
+                }
+                // Wait briefly for socket to appear then switch bridge immediately.
+                for _ in 0..20 {
+                    if target_socket.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _ = tx.send(BridgeUpdate::SocketChanged(
+                    target_socket.display().to_string(),
+                ));
+                let _ = sock_tx.send(target_socket);
+                let _ = tx.send(BridgeUpdate::Ack(
+                    "已启动本地预览模式 (Dry-Run)，正在同步状态...".into(),
+                ));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeUpdate::Error(format!(
+                    "启动本地 proxifierd 失败: {err}"
+                )));
+            }
+        }
+        return;
+    }
+
+    // Full privileged eBPF mode: prefer systemd service if installed, else `pkexec proxifierd`.
+    let has_systemd_unit = Path::new("/usr/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/etc/systemd/system/proxifierd.service").exists();
+
+    if has_systemd_unit {
+        let _ = tx.send(BridgeUpdate::Ack(
+            "正在通过 Polkit (pkexec) 启动 systemd proxifierd 服务...".into(),
+        ));
+        let status = tokio::task::spawn_blocking(|| {
+            Command::new("pkexec")
+                .args(["systemctl", "start", "proxifierd"])
+                .status()
+        })
+        .await;
+        match status {
+            Ok(Ok(s)) if s.success() => {
+                let _ = tx.send(BridgeUpdate::SocketChanged(
+                    target_socket.display().to_string(),
+                ));
+                let _ = sock_tx.send(target_socket);
+                let _ = tx.send(BridgeUpdate::Ack("proxifierd 服务已启动，正在连接...".into()));
+            }
+            Ok(Ok(s)) => {
+                let _ = tx.send(BridgeUpdate::Error(format!(
+                    "pkexec systemctl start 失败或已取消 (exit={s})"
+                )));
+            }
+            Ok(Err(err)) => {
+                let _ = tx.send(BridgeUpdate::Error(format!(
+                    "调用 pkexec 失败: {err}（也可在终端执行 `sudo systemctl start proxifierd`）"
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeUpdate::Error(format!("启动任务异常: {err}")));
+            }
+        }
+        return;
+    }
+
+    let Some(bin) = find_proxifierd_binary() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到 proxifierd 可执行文件，请先运行 `cargo xtask build`".into(),
+        ));
+        return;
+    };
+    let Some(cfg) = find_default_config() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+        ));
+        return;
+    };
+    let Some(ebpf) = find_ebpf_object() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到 eBPF 字节码 (target/bpfel-unknown-none/release/proxifier-ebpf)，请先运行 `cargo xtask build`".into(),
+        ));
+        return;
+    };
+
+    let _ = tx.send(BridgeUpdate::Ack(
+        "正在弹出管理员授权窗口 (pkexec) 启动完整 eBPF 守护进程...".into(),
+    ));
+
+    let spawn_res = Command::new("pkexec")
+        .arg(&bin)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--ebpf-path")
+        .arg(&ebpf)
+        .arg("--ipc-socket")
+        .arg(&target_socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match spawn_res {
+        Ok(_child) => {
+            let _ = tx.send(BridgeUpdate::SocketChanged(
+                target_socket.display().to_string(),
+            ));
+            let _ = sock_tx.send(target_socket);
+        }
+        Err(err) => {
+            let _ = tx.send(BridgeUpdate::Error(format!(
+                "无法调用 pkexec ({err})；请先使用「本地预览模式」或在终端执行 `sudo {} --config {} --ipc-socket {}`",
+                bin.display(),
+                cfg.display(),
+                target_socket.display()
+            )));
+        }
     }
 }
 
@@ -435,6 +739,8 @@ async fn execute_command(
             }
             _ => {}
         },
-        UiCommand::RefreshAll => unreachable!(),
+        UiCommand::RefreshAll | UiCommand::SwitchSocket(_) | UiCommand::StartDaemon { .. } => {
+            unreachable!()
+        }
     }
 }

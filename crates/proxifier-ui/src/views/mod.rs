@@ -10,14 +10,14 @@ use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
@@ -37,6 +37,9 @@ pub struct ProxifierApp {
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
     pub dark_mode: bool,
+
+    // Connection assistant input
+    pub socket_input: Entity<InputState>,
 
     // Connections filters
     pub conn_search: Entity<InputState>,
@@ -85,6 +88,12 @@ impl ProxifierApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_socket = socket_path.clone();
+        let socket_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/run/proxifier/daemon.sock or /tmp/proxifier.sock")
+                .default_value(initial_socket)
+        });
         let conn_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter app, host, IP, rule, via..."));
 
@@ -156,6 +165,7 @@ impl ProxifierApp {
             bottom_dock_open: true,
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
+            socket_input,
             conn_search,
             conn_active_only: false,
             sim_app,
@@ -194,6 +204,9 @@ impl ProxifierApp {
             BridgeUpdate::Disconnected(err) => {
                 self.state.connected = false;
                 self.state.last_error = Some(err);
+            }
+            BridgeUpdate::SocketChanged(new_sock) => {
+                self.state.socket_path = new_sock;
             }
             BridgeUpdate::FullSnapshot {
                 status,
@@ -610,8 +623,157 @@ impl ProxifierApp {
             )
     }
 
-    fn render_banner(&self, cx: &App) -> Option<impl IntoElement> {
-        let theme = cx.theme();
+    fn render_banner(&mut self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let theme = cx.theme().clone();
+        if !self.state.connected {
+            let err_detail = self
+                .state
+                .last_error
+                .clone()
+                .unwrap_or_else(|| format!("正在尝试连接 {} ...", self.state.socket_path));
+            let toast_note = self.state.toast.clone();
+            return Some(
+                v_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .bg(theme.secondary)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Tag::warning().small().child("后台守护进程未运行"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("请启动 proxifierd 以启用透明代理，或一键开启本地预览模式："),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("assist-start-ebpf")
+                                            .small()
+                                            .primary()
+                                            .label("启动完整 eBPF 服务 (Polkit 提权)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let target = std::path::PathBuf::from(
+                                                    "/run/proxifier/daemon.sock",
+                                                );
+                                                this.state.toast = Some(
+                                                    "正在请求管理员权限启动 proxifierd...".into(),
+                                                );
+                                                this.bridge.send(UiCommand::StartDaemon {
+                                                    dry_run: false,
+                                                    target_socket: target,
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assist-start-dryrun")
+                                            .small()
+                                            .secondary()
+                                            .label("一键本地预览 (免 Root / Dry-Run)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let sock = "/tmp/proxifier.sock";
+                                                this.socket_input.update(cx, |s, cx| {
+                                                    s.set_value(sock, window, cx)
+                                                });
+                                                this.state.toast = Some(
+                                                    "正在启动本地 Dry-Run 守护进程...".into(),
+                                                );
+                                                this.bridge.send(UiCommand::StartDaemon {
+                                                    dry_run: true,
+                                                    target_socket: std::path::PathBuf::from(sock),
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("IPC Socket:"),
+                            )
+                            .child(div().w(px(300.0)).child(Input::new(&self.socket_input).small()))
+                            .child(
+                                Button::new("assist-connect-custom")
+                                    .xsmall()
+                                    .outline()
+                                    .label("连接 / 重试")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this.socket_input.read(cx).value().trim().to_string();
+                                        if !raw.is_empty() {
+                                            this.bridge.send(UiCommand::SwitchSocket(
+                                                std::path::PathBuf::from(raw),
+                                            ));
+                                        } else {
+                                            this.bridge.send(UiCommand::RefreshAll);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("assist-preset-sys")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("/run/proxifier/daemon.sock")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let sock = "/run/proxifier/daemon.sock";
+                                        this.socket_input
+                                            .update(cx, |s, cx| s.set_value(sock, window, cx));
+                                        this.bridge.send(UiCommand::SwitchSocket(
+                                            std::path::PathBuf::from(sock),
+                                        ));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("assist-preset-tmp")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("/tmp/proxifier.sock")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let sock = "/tmp/proxifier.sock";
+                                        this.socket_input
+                                            .update(cx, |s, cx| s.set_value(sock, window, cx));
+                                        this.bridge.send(UiCommand::SwitchSocket(
+                                            std::path::PathBuf::from(sock),
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if let Some(note) = toast_note {
+                                format!("{note}  ({err_detail})")
+                            } else {
+                                format!("连接状态: {err_detail}")
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         if let Some(ref err) = self.state.last_error {
             return Some(
                 h_flex()
@@ -621,7 +783,8 @@ impl ProxifierApp {
                     .bg(theme.danger)
                     .text_color(theme.danger_foreground)
                     .text_xs()
-                    .child(format!("Error: {err}")),
+                    .child(format!("Error: {err}"))
+                    .into_any_element(),
             );
         }
         if let Some(ref toast) = self.state.toast {
@@ -635,7 +798,8 @@ impl ProxifierApp {
                     .border_b_1()
                     .border_color(theme.border)
                     .text_xs()
-                    .child(toast.clone()),
+                    .child(toast.clone())
+                    .into_any_element(),
             );
         }
         None
