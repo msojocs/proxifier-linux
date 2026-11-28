@@ -3,7 +3,8 @@ use std::path::Path;
 use proxifier_core::chain::ProxyHealthSnapshot;
 use proxifier_core::checker::{ProxyCheckOptions, ProxyCheckResult};
 use proxifier_core::config::{
-    DnsMode, ProxyChainConfig, ProxyServerConfig, RuleAction, RuleConfig, RuleProtocol,
+    DnsMode, ProfileConfig, ProxyChainConfig, ProxyServerConfig, RuleAction, RuleConfig,
+    RuleProtocol,
 };
 use proxifier_core::dns::FakeIpEntry;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -71,9 +72,31 @@ pub struct DaemonStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrafficSample {
+    pub timestamp_ms: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub direct_bps: u64,
+    pub proxy_bps: u64,
+    pub active_connections: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     GetStatus,
+    GetProfile,
+    SaveProfile {
+        profile: Box<ProfileConfig>,
+        persist: bool,
+    },
     SetEnabled {
         enabled: bool,
     },
@@ -101,6 +124,8 @@ pub enum IpcRequest {
         conn_id: u64,
     },
     ListFakeIpEntries,
+    GetTrafficHistory,
+    ListLogs,
     SubscribeEvents,
 }
 
@@ -108,6 +133,7 @@ pub enum IpcRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Status(DaemonStatus),
+    Profile(Box<ProfileConfig>),
     Ack {
         message: String,
     },
@@ -135,6 +161,12 @@ pub enum IpcResponse {
     FakeIpEntries {
         entries: Vec<FakeIpEntry>,
     },
+    TrafficHistory {
+        samples: Vec<TrafficSample>,
+    },
+    Logs {
+        entries: Vec<LogEntry>,
+    },
     Subscribed,
     Error {
         message: String,
@@ -156,6 +188,7 @@ pub enum DaemonEvent {
         rx_bytes: u64,
         status: ConnectionStatus,
     },
+    TrafficSample(TrafficSample),
     ProfileReloaded {
         profile_name: String,
     },

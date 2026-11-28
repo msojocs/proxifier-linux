@@ -292,6 +292,8 @@ async fn handle_connection(
         }
     };
 
+    let is_direct = matches!(rule_match.action, RuleAction::Direct);
+    ctx.record_traffic_bytes(tx, rx, is_direct);
     ctx.connections.close_by_id(conn_id, tx, rx, status);
     ctx.emit(DaemonEvent::ConnectionClosed {
         conn_id,

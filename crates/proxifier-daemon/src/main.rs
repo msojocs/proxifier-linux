@@ -133,6 +133,8 @@ async fn main() -> Result<()> {
 
     // 3. Construct shared lock-free DaemonContext and spawn all servers.
     let ctx = DaemonContext::new(active_runtime, proc_cache, ebpf_runtime.clone());
+    ctx.push_log("INFO", "proxifierd initialized");
+    Arc::clone(&ctx).spawn_traffic_sampler();
     if let Some(ring_buf) = ring_buf_opt {
         spawn_ringbuf_consumer(ring_buf, Arc::clone(&ctx));
     }

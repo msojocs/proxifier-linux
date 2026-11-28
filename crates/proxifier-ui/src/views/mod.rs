@@ -1,0 +1,735 @@
+pub mod connections;
+pub mod dns;
+pub mod logs;
+pub mod proxies;
+pub mod rules;
+pub mod traffic;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window,
+};
+use proxifier_core::checker::ProxyCheckOptions;
+use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol};
+
+use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
+use crate::state::{
+    format_rate, BottomDockTab, NavTab, SimulationOutput, UiState, MAX_UI_LOGS,
+    MAX_UI_TRAFFIC_SAMPLES,
+};
+
+pub struct ProxifierApp {
+    pub state: UiState,
+    pub bridge: IpcBridgeHandle,
+    pub tray_enabled: Option<Arc<AtomicBool>>,
+    pub active_tab: NavTab,
+    pub bottom_dock_open: bool,
+    pub bottom_dock_tab: BottomDockTab,
+    pub dark_mode: bool,
+
+    // Connections filters
+    pub conn_search: Entity<InputState>,
+    pub conn_active_only: bool,
+
+    // Rules editor & simulator inputs
+    pub sim_app: Entity<InputState>,
+    pub sim_host: Entity<InputState>,
+    pub sim_port: Entity<InputState>,
+    pub sim_proto: RuleProtocol,
+
+    pub new_rule_name: Entity<InputState>,
+    pub new_rule_apps: Entity<InputState>,
+    pub new_rule_hosts: Entity<InputState>,
+    pub new_rule_ports: Entity<InputState>,
+    pub new_rule_action_idx: usize,
+
+    // Proxy editor inputs
+    pub new_proxy_id: Entity<InputState>,
+    pub new_proxy_addr: Entity<InputState>,
+    pub new_proxy_port: Entity<InputState>,
+    pub new_proxy_proto: ProxyProtocol,
+
+    // Logs filter
+    pub log_level_filter: Option<String>,
+}
+
+impl ProxifierApp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        socket_path: String,
+        bridge: IpcBridgeHandle,
+        updates_rx: std_mpsc::Receiver<BridgeUpdate>,
+        tray_enabled: Option<Arc<AtomicBool>>,
+        dark_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let conn_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter app, host, IP, rule, via..."));
+
+        let sim_app = cx.new(|cx| InputState::new(window, cx).placeholder("app (e.g. curl)"));
+        let sim_host =
+            cx.new(|cx| InputState::new(window, cx).placeholder("host or IP (e.g. api.github.com)"));
+        let sim_port = cx.new(|cx| InputState::new(window, cx).placeholder("port (443)"));
+
+        let new_rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Rule name"));
+        let new_rule_apps =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Apps (e.g. firefox; curl)"));
+        let new_rule_hosts =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Hosts (e.g. *.github.com)"));
+        let new_rule_ports =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ports (e.g. 80; 443)"));
+
+        let new_proxy_id = cx.new(|cx| InputState::new(window, cx).placeholder("Proxy ID"));
+        let new_proxy_addr =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Address (127.0.0.1)"));
+        let new_proxy_port = cx.new(|cx| InputState::new(window, cx).placeholder("Port (1080)"));
+
+        // Poll background IPC bridge updates at ~150ms on the GPUI executor so UI stays
+        // responsive under high connection volume with minimal CPU usage.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let mut batch = Vec::new();
+                while let Ok(msg) = updates_rx.try_recv() {
+                    batch.push(msg);
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                let ok = this.update(cx, |app, cx| {
+                    for msg in batch {
+                        app.handle_bridge_update(msg);
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            state: UiState::new(socket_path),
+            bridge,
+            tray_enabled,
+            active_tab: NavTab::Connections,
+            bottom_dock_open: true,
+            bottom_dock_tab: BottomDockTab::TrafficGraph,
+            dark_mode,
+            conn_search,
+            conn_active_only: false,
+            sim_app,
+            sim_host,
+            sim_port,
+            sim_proto: RuleProtocol::Tcp,
+            new_rule_name,
+            new_rule_apps,
+            new_rule_hosts,
+            new_rule_ports,
+            new_rule_action_idx: 0,
+            new_proxy_id,
+            new_proxy_addr,
+            new_proxy_port,
+            new_proxy_proto: ProxyProtocol::Socks5,
+            log_level_filter: None,
+        }
+    }
+
+    fn handle_bridge_update(&mut self, msg: BridgeUpdate) {
+        match msg {
+            BridgeUpdate::Connected => {
+                self.state.connected = true;
+                self.state.last_error = None;
+            }
+            BridgeUpdate::Disconnected(err) => {
+                self.state.connected = false;
+                self.state.last_error = Some(err);
+            }
+            BridgeUpdate::FullSnapshot {
+                status,
+                profile,
+                health,
+                connections,
+                traffic_history,
+                fake_ip_entries,
+                logs,
+            } => {
+                self.state.connected = true;
+                self.state.last_error = None;
+                if let Some(ref flag) = self.tray_enabled {
+                    flag.store(status.enabled, Ordering::Relaxed);
+                }
+                self.state.status = Some(status);
+                self.state.profile = Some(*profile);
+                self.state.health = health;
+                self.state.connections = connections;
+                self.state.traffic_samples.clear();
+                for s in traffic_history.into_iter().take(MAX_UI_TRAFFIC_SAMPLES) {
+                    self.state.traffic_samples.push_back(s);
+                }
+                self.state.fake_ip_entries = fake_ip_entries;
+                self.state.logs.clear();
+                for l in logs.into_iter().take(MAX_UI_LOGS) {
+                    self.state.logs.push_back(l);
+                }
+            }
+            BridgeUpdate::Event(ev) => {
+                self.state.apply_event(ev);
+            }
+            BridgeUpdate::Ack(msg) => {
+                self.state.toast = Some(msg);
+                self.state.last_error = None;
+            }
+            BridgeUpdate::Error(err) => {
+                self.state.last_error = Some(err);
+                self.state.checker_running = false;
+            }
+            BridgeUpdate::CheckResults(results) => {
+                self.state.checker_running = false;
+                self.state.checker_results = results;
+                self.state.toast = Some("Proxy check completed".into());
+            }
+            BridgeUpdate::SimulateResult {
+                summary,
+                rule_name,
+                action,
+            } => {
+                self.state.simulation = Some(SimulationOutput {
+                    summary,
+                    rule_name,
+                    action,
+                });
+            }
+            BridgeUpdate::FakeIpEntries(entries) => {
+                self.state.fake_ip_entries = entries;
+            }
+        }
+    }
+
+    pub fn save_profile_mutation(&mut self, mutate: impl FnOnce(&mut proxifier_core::config::ProfileConfig)) {
+        if let Some(mut profile) = self.state.profile.clone() {
+            mutate(&mut profile);
+            self.state.profile = Some(profile.clone());
+            self.bridge.send(UiCommand::SaveProfile {
+                profile: Box::new(profile),
+                persist: true,
+            });
+        }
+    }
+
+    pub fn add_quick_app_rule(&mut self, app_name: String, action: RuleAction) {
+        let label = match &action {
+            RuleAction::Block => format!("Block {app_name}"),
+            RuleAction::Direct => format!("Direct {app_name}"),
+            RuleAction::Proxy { proxy_id } => format!("{app_name} via {proxy_id}"),
+            RuleAction::Chain { chain_id } => format!("{app_name} via {chain_id}"),
+        };
+        self.save_profile_mutation(|profile| {
+            profile.rules.insert(
+                0,
+                RuleConfig {
+                    name: label,
+                    enabled: true,
+                    applications: vec![app_name],
+                    target_hosts: Vec::new(),
+                    target_ports: Vec::new(),
+                    protocols: Vec::new(),
+                    action,
+                },
+            );
+        });
+    }
+
+    pub fn available_rule_actions(&self) -> Vec<(String, RuleAction)> {
+        let mut out = vec![
+            ("Direct".to_string(), RuleAction::Direct),
+            ("Block".to_string(), RuleAction::Block),
+        ];
+        if let Some(ref p) = self.state.profile {
+            for proxy in &p.proxies {
+                out.push((
+                    format!("Proxy: {}", proxy.id),
+                    RuleAction::Proxy {
+                        proxy_id: proxy.id.clone(),
+                    },
+                ));
+            }
+            for chain in &p.chains {
+                out.push((
+                    format!("Chain: {}", chain.id),
+                    RuleAction::Chain {
+                        chain_id: chain.id.clone(),
+                    },
+                ));
+            }
+        }
+        out
+    }
+
+    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let connected = self.state.connected;
+        let enabled = self
+            .state
+            .status
+            .as_ref()
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        let profile_name = self
+            .state
+            .status
+            .as_ref()
+            .map(|s| s.profile_name.clone())
+            .unwrap_or_else(|| "Disconnected".into());
+        let (tx_bps, rx_bps) = self.state.latest_rates();
+
+        h_flex()
+            .w_full()
+            .h(px(48.0))
+            .px_4()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .child("Proxifier Linux"),
+                    )
+                    .child(if connected {
+                        Tag::success().small().child("Daemon Connected")
+                    } else {
+                        Tag::danger().small().child("Disconnected")
+                    })
+                    .child(Tag::secondary().small().child(format!("Profile: {profile_name}")))
+                    .child(
+                        Switch::new("global-enable-switch")
+                            .checked(enabled)
+                            .label(if enabled { "Active" } else { "Paused" })
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let next = *checked;
+                                if let Some(ref mut st) = this.state.status {
+                                    st.enabled = next;
+                                }
+                                if let Some(ref flag) = this.tray_enabled {
+                                    flag.store(next, Ordering::Relaxed);
+                                }
+                                this.bridge.send(UiCommand::SetEnabled(next));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "UP {}  |  DOWN {}",
+                                format_rate(tx_bps),
+                                format_rate(rx_bps)
+                            )),
+                    )
+                    .child(
+                        Button::new("hdr-check-proxies")
+                            .small()
+                            .secondary()
+                            .label(if self.state.checker_running {
+                                "Checking..."
+                            } else {
+                                "Proxy Checker"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_tab = NavTab::Proxies;
+                                this.state.checker_running = true;
+                                this.bridge.send(UiCommand::CheckProxies {
+                                    proxy_id: None,
+                                    options: ProxyCheckOptions::default(),
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("hdr-reload")
+                            .small()
+                            .outline()
+                            .label("Reload")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.bridge.send(UiCommand::ReloadProfile);
+                            })),
+                    )
+                    .child(
+                        Button::new("hdr-theme")
+                            .small()
+                            .outline()
+                            .label(if self.dark_mode { "Light" } else { "Dark" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dark_mode = !this.dark_mode;
+                                let mode = if this.dark_mode {
+                                    ThemeMode::Dark
+                                } else {
+                                    ThemeMode::Light
+                                };
+                                Theme::change(mode, Some(window), cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let active_conns = self
+            .state
+            .status
+            .as_ref()
+            .map(|s| s.active_connections)
+            .unwrap_or(0);
+        let rules_cnt = self
+            .state
+            .profile
+            .as_ref()
+            .map(|p| p.rules.len())
+            .unwrap_or(0);
+        let proxies_cnt = self
+            .state
+            .profile
+            .as_ref()
+            .map(|p| p.proxies.len())
+            .unwrap_or(0);
+        let chains_cnt = self
+            .state
+            .profile
+            .as_ref()
+            .map(|p| p.chains.len())
+            .unwrap_or(0);
+        let fake_ip_cnt = self.state.fake_ip_entries.len();
+        let logs_cnt = self.state.logs.len();
+
+        let nav_items: [(NavTab, &str, String); 6] = [
+            (NavTab::Connections, "Connections", active_conns.to_string()),
+            (NavTab::Traffic, "Traffic & Stats", String::new()),
+            (NavTab::Rules, "Rules", rules_cnt.to_string()),
+            (
+                NavTab::Proxies,
+                "Proxies & Chains",
+                format!("{proxies_cnt}/{chains_cnt}"),
+            ),
+            (NavTab::Dns, "DNS & Fake-IP", fake_ip_cnt.to_string()),
+            (NavTab::Logs, "Logs", logs_cnt.to_string()),
+        ];
+
+        let ebpf_status = match &self.state.status {
+            Some(s) if s.ebpf_attached => ("eBPF: Attached (12 hooks)", theme.success),
+            Some(_) => ("eBPF: Dry-Run Mode", theme.warning),
+            None => ("eBPF: Offline", theme.danger),
+        };
+        let dns_status = self
+            .state
+            .status
+            .as_ref()
+            .map(|s| format!("DNS: {:?} (proxy={})", s.dns_mode, s.effective_proxy_dns))
+            .unwrap_or_else(|| "DNS: --".into());
+
+        v_flex()
+            .w(px(210.0))
+            .h_full()
+            .justify_between()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .p_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .children(nav_items.into_iter().map(|(tab, label, badge)| {
+                        let selected = self.active_tab == tab;
+                        let bg = if selected {
+                            theme.accent
+                        } else {
+                            theme.transparent
+                        };
+                        let fg = if selected {
+                            theme.accent_foreground
+                        } else {
+                            theme.foreground
+                        };
+                        div()
+                            .id(SharedString::from(format!("nav-{label}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_sm()
+                            .hover(|s| s.bg(theme.secondary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_tab = tab;
+                                if tab == NavTab::Dns {
+                                    this.bridge.send(UiCommand::RefreshDnsCache);
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .when(!badge.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(badge),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ebpf_status.1)
+                            .child(ebpf_status.0),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(dns_status),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .overflow_hidden()
+                            .child(self.state.socket_path.clone()),
+                    )
+                    .child(
+                        Button::new("sidebar-refresh")
+                            .xsmall()
+                            .outline()
+                            .label("Reconnect / Sync")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.bridge.send(UiCommand::RefreshAll);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_banner(&self, cx: &App) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        if let Some(ref err) = self.state.last_error {
+            return Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .bg(theme.danger)
+                    .text_color(theme.danger_foreground)
+                    .text_xs()
+                    .child(format!("Error: {err}")),
+            );
+        }
+        if let Some(ref toast) = self.state.toast {
+            return Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .bg(theme.secondary)
+                    .text_color(theme.foreground)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .child(toast.clone()),
+            );
+        }
+        None
+    }
+
+    fn render_bottom_dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let dock_tab = self.bottom_dock_tab;
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(34.0))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(theme.secondary)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("dock-tab-graph")
+                                    .xsmall()
+                                    .with_variant(if dock_tab == BottomDockTab::TrafficGraph {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Ghost
+                                    })
+                                    .label("Traffic Graph")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bottom_dock_tab = BottomDockTab::TrafficGraph;
+                                        this.bottom_dock_open = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("dock-tab-logs")
+                                    .xsmall()
+                                    .with_variant(if dock_tab == BottomDockTab::LiveLogs {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Ghost
+                                    })
+                                    .label(format!("Live Logs ({})", self.state.logs.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bottom_dock_tab = BottomDockTab::LiveLogs;
+                                        this.bottom_dock_open = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("dock-collapse")
+                            .xsmall()
+                            .ghost()
+                            .label(if self.bottom_dock_open {
+                                "Collapse"
+                            } else {
+                                "Expand"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bottom_dock_open = !this.bottom_dock_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().flex_1().w_full().overflow_hidden().child(
+                match dock_tab {
+                    BottomDockTab::TrafficGraph => {
+                        traffic::render_compact_traffic_chart(self, cx).into_any_element()
+                    }
+                    BottomDockTab::LiveLogs => {
+                        logs::render_compact_log_tail(self, cx).into_any_element()
+                    }
+                },
+            ))
+    }
+}
+
+impl Render for ProxifierApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let active_page = match self.active_tab {
+            NavTab::Connections => connections::render(self, cx).into_any_element(),
+            NavTab::Traffic => traffic::render(self, cx).into_any_element(),
+            NavTab::Rules => rules::render(self, cx).into_any_element(),
+            NavTab::Proxies => proxies::render(self, cx).into_any_element(),
+            NavTab::Dns => dns::render(self, cx).into_any_element(),
+            NavTab::Logs => logs::render(self, cx).into_any_element(),
+        };
+
+        let center_content = if self.bottom_dock_open {
+            v_resizable("proxifier-main-vsplit")
+                .child(resizable_panel().child(active_page))
+                .child(
+                    resizable_panel()
+                        .size(px(210.0))
+                        .child(self.render_bottom_dock(cx)),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .size_full()
+                .child(div().flex_1().w_full().overflow_hidden().child(active_page))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(32.0))
+                        .px_3()
+                        .items_center()
+                        .justify_between()
+                        .bg(theme.secondary)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Bottom Dock collapsed"),
+                        )
+                        .child(
+                            Button::new("dock-reopen")
+                                .xsmall()
+                                .ghost()
+                                .label("Expand Graph / Logs")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bottom_dock_open = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_header(cx))
+            .children(self.render_banner(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(self.render_sidebar(cx))
+                    .child(div().flex_1().h_full().overflow_hidden().child(center_content)),
+            )
+    }
+}

@@ -10,7 +10,9 @@ use proxifier_core::chain::ChainManager;
 use proxifier_core::config::ProfileConfig;
 use proxifier_core::dns::DnsEngine;
 use proxifier_core::rules::CompiledRuleSet;
-use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent, DaemonStatus};
+use proxifier_ipc::{
+    ConnectionSnapshot, ConnectionStatus, DaemonEvent, DaemonStatus, LogEntry, TrafficSample,
+};
 use tokio::sync::{broadcast, oneshot};
 use tracing::info;
 
@@ -18,6 +20,8 @@ use crate::ebpf::EbpfRuntime;
 use crate::proc_cache::ProcCache;
 
 const MAX_HISTORY_CONNS: usize = 5_000;
+const MAX_TRAFFIC_SAMPLES: usize = 180;
+const MAX_LOG_ENTRIES: usize = 2_000;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -200,6 +204,12 @@ pub struct DaemonContext {
     pub ebpf: Option<Arc<EbpfRuntime>>,
     pub connections: ConnectionRegistry,
     pub events_tx: broadcast::Sender<DaemonEvent>,
+    traffic_history: Mutex<VecDeque<TrafficSample>>,
+    logs: Mutex<VecDeque<LogEntry>>,
+    total_tx_bytes: AtomicU64,
+    total_rx_bytes: AtomicU64,
+    total_direct_bytes: AtomicU64,
+    total_proxy_bytes: AtomicU64,
 }
 
 impl DaemonContext {
@@ -216,11 +226,152 @@ impl DaemonContext {
             ebpf,
             connections: ConnectionRegistry::new(),
             events_tx,
+            traffic_history: Mutex::new(VecDeque::with_capacity(MAX_TRAFFIC_SAMPLES)),
+            logs: Mutex::new(VecDeque::with_capacity(256)),
+            total_tx_bytes: AtomicU64::new(0),
+            total_rx_bytes: AtomicU64::new(0),
+            total_direct_bytes: AtomicU64::new(0),
+            total_proxy_bytes: AtomicU64::new(0),
         })
     }
 
     pub fn emit(&self, event: DaemonEvent) {
+        if let DaemonEvent::Log {
+            ref level,
+            ref message,
+            timestamp_ms,
+        } = event
+        {
+            let mut logs = self.logs.lock().expect("logs lock poisoned");
+            if logs.len() >= MAX_LOG_ENTRIES {
+                logs.pop_front();
+            }
+            logs.push_back(LogEntry {
+                timestamp_ms,
+                level: level.clone(),
+                message: message.clone(),
+            });
+        }
         let _ = self.events_tx.send(event);
+    }
+
+    pub fn push_log(&self, level: &str, message: impl Into<String>) {
+        self.emit(DaemonEvent::Log {
+            level: level.to_string(),
+            message: message.into(),
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    pub fn record_traffic_bytes(&self, tx: u64, rx: u64, is_direct: bool) {
+        self.total_tx_bytes.fetch_add(tx, Ordering::Relaxed);
+        self.total_rx_bytes.fetch_add(rx, Ordering::Relaxed);
+        let sum = tx.saturating_add(rx);
+        if is_direct {
+            self.total_direct_bytes.fetch_add(sum, Ordering::Relaxed);
+        } else {
+            self.total_proxy_bytes.fetch_add(sum, Ordering::Relaxed);
+        }
+    }
+
+    pub fn traffic_history(&self) -> Vec<TrafficSample> {
+        self.traffic_history
+            .lock()
+            .expect("traffic_history lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn recent_logs(&self) -> Vec<LogEntry> {
+        self.logs
+            .lock()
+            .expect("logs lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Spawns a 1-second traffic sampler that computes byte rates and broadcasts
+    /// `DaemonEvent::TrafficSample` for real-time desktop charts.
+    pub fn spawn_traffic_sampler(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut prev_tx = self.total_tx_bytes.load(Ordering::Relaxed);
+            let mut prev_rx = self.total_rx_bytes.load(Ordering::Relaxed);
+            let mut prev_direct = self.total_direct_bytes.load(Ordering::Relaxed);
+            let mut prev_proxy = self.total_proxy_bytes.load(Ordering::Relaxed);
+
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let cur_tx = self.total_tx_bytes.load(Ordering::Relaxed);
+                let cur_rx = self.total_rx_bytes.load(Ordering::Relaxed);
+                let cur_direct = self.total_direct_bytes.load(Ordering::Relaxed);
+                let cur_proxy = self.total_proxy_bytes.load(Ordering::Relaxed);
+
+                let (active_connections, _) = self.connections.counts();
+                let sample = TrafficSample {
+                    timestamp_ms: now_ms(),
+                    tx_bps: cur_tx.saturating_sub(prev_tx),
+                    rx_bps: cur_rx.saturating_sub(prev_rx),
+                    direct_bps: cur_direct.saturating_sub(prev_direct),
+                    proxy_bps: cur_proxy.saturating_sub(prev_proxy),
+                    active_connections,
+                };
+
+                prev_tx = cur_tx;
+                prev_rx = cur_rx;
+                prev_direct = cur_direct;
+                prev_proxy = cur_proxy;
+
+                {
+                    let mut hist = self
+                        .traffic_history
+                        .lock()
+                        .expect("traffic_history lock poisoned");
+                    if hist.len() >= MAX_TRAFFIC_SAMPLES {
+                        hist.pop_front();
+                    }
+                    hist.push_back(sample.clone());
+                }
+                self.emit(DaemonEvent::TrafficSample(sample));
+            }
+        });
+    }
+
+    /// Validates, optionally persists to TOML, compiles, and atomically applies an edited profile.
+    pub fn apply_profile(&self, profile: ProfileConfig, persist: bool) -> Result<String> {
+        profile.validate().context("profile validation failed")?;
+        let target_path = self.active.load().config_path.clone();
+
+        if persist {
+            let serialized =
+                toml::to_string_pretty(&profile).context("failed to serialize profile to TOML")?;
+            std::fs::write(&target_path, serialized).with_context(|| {
+                format!("failed to persist profile to {}", target_path.display())
+            })?;
+        }
+
+        let new_runtime = ActiveRuntime::build(target_path.clone(), profile)?;
+        let offload = new_runtime.rules.build_kernel_offload_plan();
+        let profile_name = new_runtime.profile.name.clone();
+
+        if let Some(ebpf) = &self.ebpf {
+            let enabled = self.enabled.load(Ordering::SeqCst);
+            ebpf.sync_profile_maps(&new_runtime.profile, &offload, enabled)?;
+        }
+
+        self.active.store(Arc::new(new_runtime));
+        info!(profile = %profile_name, persist, "profile updated and applied");
+        self.push_log(
+            "INFO",
+            format!("Profile '{profile_name}' updated (persist={persist})"),
+        );
+        self.emit(DaemonEvent::ProfileReloaded {
+            profile_name: profile_name.clone(),
+        });
+        Ok(profile_name)
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {

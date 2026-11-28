@@ -311,6 +311,17 @@ async fn main() -> Result<()> {
                 println!("{:<26} {}", e.ip, e.domain);
             }
         }
+        IpcResponse::Profile(p) => {
+            println!("{}", serde_json::to_string_pretty(&p)?);
+        }
+        IpcResponse::TrafficHistory { samples } => {
+            println!("{}", serde_json::to_string_pretty(&samples)?);
+        }
+        IpcResponse::Logs { entries } => {
+            for e in entries {
+                println!("[{} @{}] {}", e.level, e.timestamp_ms, e.message);
+            }
+        }
         IpcResponse::Subscribed => {}
     }
 
@@ -344,6 +355,12 @@ fn print_event(ev: &DaemonEvent) {
             status,
         } => {
             println!("[CLOSE] #{conn_id} status={status:?} tx={tx_bytes}B rx={rx_bytes}B");
+        }
+        DaemonEvent::TrafficSample(s) => {
+            println!(
+                "[RATE]  tx={}B/s rx={}B/s direct={}B/s proxy={}B/s active={}",
+                s.tx_bps, s.rx_bps, s.direct_bps, s.proxy_bps, s.active_connections
+            );
         }
         DaemonEvent::ProfileReloaded { profile_name } => {
             println!("[RELOAD] active profile switched/reloaded: {profile_name}");

@@ -110,6 +110,15 @@ async fn handle_ipc_client(mut stream: UnixStream, ctx: Arc<DaemonContext>) {
 async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
     match req {
         IpcRequest::GetStatus => IpcResponse::Status(ctx.status()),
+        IpcRequest::GetProfile => IpcResponse::Profile(Box::new(ctx.active.load().profile.clone())),
+        IpcRequest::SaveProfile { profile, persist } => match ctx.apply_profile(*profile, persist) {
+            Ok(name) => IpcResponse::Ack {
+                message: format!("saved and applied profile '{name}'"),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("{err:#}"),
+            },
+        },
         IpcRequest::SetEnabled { enabled } => match ctx.set_enabled(enabled) {
             Ok(()) => IpcResponse::Ack {
                 message: format!(
@@ -231,6 +240,12 @@ async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
                 entries: rt.dns.list_fake_ip_entries(),
             }
         }
+        IpcRequest::GetTrafficHistory => IpcResponse::TrafficHistory {
+            samples: ctx.traffic_history(),
+        },
+        IpcRequest::ListLogs => IpcResponse::Logs {
+            entries: ctx.recent_logs(),
+        },
         IpcRequest::SubscribeEvents => unreachable!(),
     }
 }
