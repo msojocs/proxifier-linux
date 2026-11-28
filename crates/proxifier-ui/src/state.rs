@@ -12,6 +12,7 @@ use proxifier_ipc::{
 pub const MAX_UI_CONNECTIONS: usize = 5_000;
 pub const MAX_UI_TRAFFIC_SAMPLES: usize = 120;
 pub const MAX_UI_LOGS: usize = 2_000;
+pub const TERMINAL_CONN_RETENTION: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -36,6 +37,17 @@ pub enum ActiveModal {
     ProxyEditor(Option<usize>),
     /// Proxy Checker diagnostics modal.
     ProxyChecker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnSortCol {
+    App,
+    Proto,
+    Target,
+    Rule,
+    Via,
+    TimeStatus,
+    Traffic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +160,8 @@ pub struct UiState {
     pub profile: Option<ProfileConfig>,
     pub health: Vec<ProxyHealthSnapshot>,
     pub connections: Vec<ConnectionSnapshot>,
+    conn_remove_after: HashMap<u64, Instant>,
+    conn_closed_at_ms: HashMap<u64, u64>,
     closed_app_stats: HashMap<String, (u64, u64, u64)>,
     closed_via_stats: HashMap<String, (u64, u64, u64)>,
     pub traffic_samples: VecDeque<TrafficSample>,
@@ -171,6 +185,8 @@ impl UiState {
             profile: None,
             health: Vec::new(),
             connections: Vec::new(),
+            conn_remove_after: HashMap::new(),
+            conn_closed_at_ms: HashMap::new(),
             closed_app_stats: HashMap::new(),
             closed_via_stats: HashMap::new(),
             traffic_samples: VecDeque::with_capacity(MAX_UI_TRAFFIC_SAMPLES),
@@ -222,11 +238,15 @@ impl UiState {
     }
 
     /// Replaces `self.connections` from a daemon snapshot: closed connections are folded into
-    /// cumulative traffic stats instead of staying in the live list, and direct connections are
-    /// dropped when `track_direct_stats` is disabled.
+    /// cumulative traffic stats instead of staying in the live list, error connections are
+    /// scheduled for auto-removal after 3 seconds, and direct connections are dropped when
+    /// `track_direct_stats` is disabled.
     pub fn load_connections_snapshot(&mut self, incoming: Vec<ConnectionSnapshot>) {
         let track_direct = self.track_direct_stats_enabled();
+        let now = Instant::now();
         self.connections.clear();
+        self.conn_remove_after.clear();
+        self.conn_closed_at_ms.clear();
         self.closed_app_stats.clear();
         self.closed_via_stats.clear();
         for conn in incoming {
@@ -236,6 +256,10 @@ impl UiState {
             if conn.status == ConnectionStatus::Closed {
                 self.record_closed_stats(&conn.app_name, &conn.via, conn.tx_bytes, conn.rx_bytes);
             } else {
+                if conn.status == ConnectionStatus::Error {
+                    self.conn_remove_after
+                        .insert(conn.conn_id, now + TERMINAL_CONN_RETENTION);
+                }
                 self.connections.push(conn);
             }
         }
@@ -244,10 +268,69 @@ impl UiState {
 
     /// Immediately removes all direct connections and direct stats from UI state.
     pub fn prune_direct_connections(&mut self) {
-        self.connections.retain(|c| !is_direct_connection(c));
+        self.connections.retain(|c| {
+            let keep = !is_direct_connection(c);
+            if !keep {
+                self.conn_remove_after.remove(&c.conn_id);
+                self.conn_closed_at_ms.remove(&c.conn_id);
+            }
+            keep
+        });
         self.closed_via_stats
             .retain(|via, _| !is_direct_via(via));
         self.recompute_active_count();
+    }
+
+    /// Removes `Closed` / `Error` connections whose 3-second retention window has elapsed,
+    /// folding their bytes into cumulative stats. Returns `true` if any were removed.
+    pub fn prune_expired_connections(&mut self) -> bool {
+        self.prune_expired_connections_at(Instant::now())
+    }
+
+    pub fn prune_expired_connections_at(&mut self, now: Instant) -> bool {
+        if self.conn_remove_after.is_empty() {
+            return false;
+        }
+        let track_direct = self.track_direct_stats_enabled();
+        let mut removed_any = false;
+        let mut i = 0;
+        while i < self.connections.len() {
+            let conn_id = self.connections[i].conn_id;
+            let expired = self
+                .conn_remove_after
+                .get(&conn_id)
+                .is_some_and(|&deadline| now >= deadline);
+            if expired {
+                let removed = self.connections.remove(i);
+                self.conn_remove_after.remove(&conn_id);
+                self.conn_closed_at_ms.remove(&conn_id);
+                if track_direct || !is_direct_connection(&removed) {
+                    self.record_closed_stats(
+                        &removed.app_name,
+                        &removed.via,
+                        removed.tx_bytes,
+                        removed.rx_bytes,
+                    );
+                }
+                removed_any = true;
+            } else {
+                i += 1;
+            }
+        }
+        if removed_any {
+            self.recompute_active_count();
+        }
+        removed_any
+    }
+
+    pub fn has_active_connections(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|c| c.status == ConnectionStatus::Active)
+    }
+
+    pub fn closed_at_ms(&self, conn_id: u64) -> Option<u64> {
+        self.conn_closed_at_ms.get(&conn_id).copied()
     }
 
     fn record_closed_stats(&mut self, app_name: &str, via: &str, tx_bytes: u64, rx_bytes: u64) {
@@ -274,17 +357,33 @@ impl UiState {
                 if !self.track_direct_stats_enabled() && is_direct_connection(&snap) {
                     return;
                 }
+                let conn_id = snap.conn_id;
+                let terminal = matches!(
+                    snap.status,
+                    ConnectionStatus::Closed | ConnectionStatus::Error
+                );
                 if let Some(existing) = self
                     .connections
                     .iter_mut()
-                    .find(|c| c.conn_id == snap.conn_id)
+                    .find(|c| c.conn_id == conn_id)
                 {
                     *existing = snap;
                 } else {
                     self.connections.insert(0, snap);
                     if self.connections.len() > MAX_UI_CONNECTIONS {
-                        self.connections.truncate(MAX_UI_CONNECTIONS);
+                        for dropped in self.connections.drain(MAX_UI_CONNECTIONS..) {
+                            self.conn_remove_after.remove(&dropped.conn_id);
+                            self.conn_closed_at_ms.remove(&dropped.conn_id);
+                        }
                     }
+                }
+                if terminal {
+                    self.conn_remove_after
+                        .insert(conn_id, Instant::now() + TERMINAL_CONN_RETENTION);
+                    self.conn_closed_at_ms.insert(conn_id, current_unix_ms());
+                } else {
+                    self.conn_remove_after.remove(&conn_id);
+                    self.conn_closed_at_ms.remove(&conn_id);
                 }
                 self.recompute_active_count();
             }
@@ -302,17 +401,16 @@ impl UiState {
                 conn_id,
                 tx_bytes,
                 rx_bytes,
-                status: _,
+                status,
             } => {
-                if let Some(pos) = self.connections.iter().position(|c| c.conn_id == conn_id) {
-                    let removed = self.connections.remove(pos);
-                    if self.track_direct_stats_enabled() || !is_direct_connection(&removed) {
-                        self.record_closed_stats(
-                            &removed.app_name,
-                            &removed.via,
-                            tx_bytes,
-                            rx_bytes,
-                        );
+                if let Some(c) = self.connections.iter_mut().find(|c| c.conn_id == conn_id) {
+                    c.tx_bytes = tx_bytes;
+                    c.rx_bytes = rx_bytes;
+                    c.status = status;
+                    if matches!(status, ConnectionStatus::Closed | ConnectionStatus::Error) {
+                        self.conn_remove_after
+                            .insert(conn_id, Instant::now() + TERMINAL_CONN_RETENTION);
+                        self.conn_closed_at_ms.insert(conn_id, current_unix_ms());
                     }
                 }
                 self.recompute_active_count();
@@ -386,6 +484,67 @@ impl UiState {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Sorts a slice of indices into `self.connections` by the chosen column and direction.
+    pub fn sort_connection_indices(
+        &self,
+        indices: &mut [usize],
+        col: ConnSortCol,
+        ascending: bool,
+        now_ms: u64,
+    ) {
+        let status_rank = |s: ConnectionStatus| match s {
+            ConnectionStatus::Active => 0u8,
+            ConnectionStatus::Blocked => 1,
+            ConnectionStatus::Closed => 2,
+            ConnectionStatus::Error => 3,
+        };
+        let elapsed_ms = |c: &ConnectionSnapshot| {
+            let end = if c.status == ConnectionStatus::Closed {
+                self.closed_at_ms(c.conn_id).unwrap_or(now_ms)
+            } else {
+                now_ms
+            };
+            end.saturating_sub(c.started_at_ms)
+        };
+
+        indices.sort_by(|&ai, &bi| {
+            let a = &self.connections[ai];
+            let b = &self.connections[bi];
+            let ord = match col {
+                ConnSortCol::App => a
+                    .app_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.app_name.to_ascii_lowercase())
+                    .then_with(|| a.pid.cmp(&b.pid)),
+                ConnSortCol::Proto => format!("{:?}", a.protocol).cmp(&format!("{:?}", b.protocol)),
+                ConnSortCol::Target => {
+                    let ta = a.dst_host.as_deref().unwrap_or(&a.dst_ip).to_ascii_lowercase();
+                    let tb = b.dst_host.as_deref().unwrap_or(&b.dst_ip).to_ascii_lowercase();
+                    ta.cmp(&tb).then_with(|| a.dst_port.cmp(&b.dst_port))
+                }
+                ConnSortCol::Rule => a
+                    .rule_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.rule_name.to_ascii_lowercase()),
+                ConnSortCol::Via => a
+                    .via
+                    .to_ascii_lowercase()
+                    .cmp(&b.via.to_ascii_lowercase()),
+                ConnSortCol::TimeStatus => status_rank(a.status)
+                    .cmp(&status_rank(b.status))
+                    .then_with(|| elapsed_ms(a).cmp(&elapsed_ms(b))),
+                ConnSortCol::Traffic => a
+                    .tx_bytes
+                    .saturating_add(a.rx_bytes)
+                    .cmp(&b.tx_bytes.saturating_add(b.rx_bytes))
+                    .then_with(|| a.rx_bytes.cmp(&b.rx_bytes))
+                    .then_with(|| a.tx_bytes.cmp(&b.tx_bytes)),
+            };
+            let ord = if ascending { ord } else { ord.reverse() };
+            ord.then_with(|| b.conn_id.cmp(&a.conn_id))
+        });
     }
 
     /// Aggregates traffic and connection counts grouped by application name.
@@ -513,6 +672,28 @@ pub fn format_rate(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
 
+pub fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Formats an active connection's elapsed duration as `MM:SS` or `HH:MM:SS`.
+pub fn format_connection_duration(started_at_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(started_at_ms) / 1000;
+    if secs < 3600 {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    }
+}
+
 /// Formats a millisecond UNIX timestamp in classic Proxifier local time format: `[MM.DD HH:MM:SS]`.
 pub fn format_log_timestamp(timestamp_ms: u64) -> String {
     let secs = (timestamp_ms / 1000) as libc::time_t;
@@ -609,9 +790,22 @@ mod tests {
             status: ConnectionStatus::Closed,
         });
 
-        assert_eq!(st.filtered_connection_indices("github", false), vec![0]);
+        assert_eq!(st.filtered_connection_indices("github", false), vec![1]);
         assert_eq!(st.filtered_connection_indices("", true).len(), 1);
-        // Closed connection should be auto-removed from live connections list
+        // Closed connection stays visible as Closed for 3s before auto-removal
+        assert_eq!(st.connections.len(), 2);
+        assert_eq!(st.connections[0].conn_id, 2);
+        assert_eq!(st.connections[0].status, ConnectionStatus::Closed);
+
+        // Stats should not double-count while waiting for removal
+        let app_stats = st.app_statistics();
+        assert_eq!(app_stats[0].app_name, "firefox");
+        assert_eq!(app_stats[0].rx_bytes, 8192);
+        assert_eq!(app_stats[1].app_name, "curl");
+        assert_eq!(app_stats[1].rx_bytes, 1200);
+
+        // After 3 seconds, closed connection is pruned and folded into cumulative stats
+        assert!(st.prune_expired_connections_at(Instant::now() + TERMINAL_CONN_RETENTION));
         assert_eq!(st.connections.len(), 1);
         assert_eq!(st.connections[0].conn_id, 1);
 
@@ -623,6 +817,49 @@ mod tests {
 
         let via_stats = st.via_statistics();
         assert_eq!(via_stats[0].via, "local-socks5");
+    }
+
+    #[test]
+    fn error_connections_auto_remove_after_retention() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        let mut err_conn = sample_conn(10, "curl", Some("bad.local"), "local-socks5", 0, 0);
+        err_conn.status = ConnectionStatus::Error;
+        st.apply_event(DaemonEvent::ConnectionOpened(err_conn));
+
+        assert_eq!(st.connections.len(), 1);
+        assert!(!st.prune_expired_connections_at(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(st.connections.len(), 1);
+        assert!(st.prune_expired_connections_at(Instant::now() + TERMINAL_CONN_RETENTION));
+        assert!(st.connections.is_empty());
+    }
+
+    #[test]
+    fn formats_connection_duration_cleanly() {
+        assert_eq!(format_connection_duration(10_000, 10_000), "00:00");
+        assert_eq!(format_connection_duration(10_000, 75_500), "01:05");
+        assert_eq!(format_connection_duration(0, 3_661_000), "01:01:01");
+    }
+
+    #[test]
+    fn sorts_connection_indices_by_column() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        let mut c1 = sample_conn(1, "zeta", Some("b.example.com"), "Direct", 100, 100);
+        c1.started_at_ms = 5_000;
+        let mut c2 = sample_conn(2, "alpha", Some("a.example.com"), "proxy-1", 500, 900);
+        c2.started_at_ms = 1_000;
+        st.apply_event(DaemonEvent::ConnectionOpened(c1));
+        st.apply_event(DaemonEvent::ConnectionOpened(c2));
+
+        let mut idx = st.filtered_connection_indices("", false);
+        st.sort_connection_indices(&mut idx, ConnSortCol::App, true, 10_000);
+        assert_eq!(st.connections[idx[0]].app_name, "alpha");
+
+        st.sort_connection_indices(&mut idx, ConnSortCol::Traffic, false, 10_000);
+        assert_eq!(st.connections[idx[0]].conn_id, 2);
+
+        st.sort_connection_indices(&mut idx, ConnSortCol::TimeStatus, true, 10_000);
+        // c1 elapsed 5s < c2 elapsed 9s
+        assert_eq!(st.connections[idx[0]].conn_id, 1);
     }
 
     #[test]

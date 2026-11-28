@@ -17,7 +17,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IndexPath, Sizable, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, IndexPath, Sizable, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -30,8 +30,8 @@ use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, ActiveModal, BottomDockTab, LogFontSize, LogVerbosity, NavTab, NotificationKind,
-    SimulationOutput, UiState, MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
+    format_rate, ActiveModal, BottomDockTab, ConnSortCol, LogFontSize, LogVerbosity, NavTab,
+    NotificationKind, SimulationOutput, UiState, MAX_UI_LOGS, MAX_UI_TRAFFIC_SAMPLES,
 };
 use crate::tray::TrayHandles;
 
@@ -56,6 +56,7 @@ pub struct ProxifierApp {
     // Connections filters & table layout
     pub conn_search: Entity<InputState>,
     pub conn_active_only: bool,
+    pub conn_sort: Option<(ConnSortCol, bool)>,
     pub conn_col_widths: [f32; 8],
     pub conn_resizing_col: Option<(usize, f32, f32)>,
     pub conn_h_scroll: ScrollHandle,
@@ -206,8 +207,10 @@ impl ProxifierApp {
             });
         }
 
-        // Poll background IPC bridge updates and notification expirations at ~150ms
+        // Poll background IPC bridge updates, notification expirations, and
+        // terminal connection retention at ~150ms.
         cx.spawn(async move |this, cx| {
+            let mut last_duration_tick_sec = crate::state::current_unix_ms() / 1000;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
@@ -217,6 +220,11 @@ impl ProxifierApp {
                     .lock()
                     .map(|rx| rx.try_iter().collect::<Vec<_>>())
                     .unwrap_or_default();
+                let now_sec = crate::state::current_unix_ms() / 1000;
+                let second_elapsed = now_sec != last_duration_tick_sec;
+                if second_elapsed {
+                    last_duration_tick_sec = now_sec;
+                }
 
                 let ok = this.update(cx, |app, cx| {
                     let mut changed = !batch.is_empty();
@@ -224,6 +232,15 @@ impl ProxifierApp {
                         app.handle_bridge_update(msg);
                     }
                     if app.state.prune_expired_notifications() {
+                        changed = true;
+                    }
+                    if app.state.prune_expired_connections() {
+                        changed = true;
+                    }
+                    if second_elapsed
+                        && app.active_tab == NavTab::Connections
+                        && app.state.has_active_connections()
+                    {
                         changed = true;
                     }
                     if changed {
@@ -252,6 +269,7 @@ impl ProxifierApp {
             set_connect_timeout,
             conn_search,
             conn_active_only: false,
+            conn_sort: None,
             conn_col_widths: connections::DEFAULT_COL_WIDTHS,
             conn_resizing_col: None,
             conn_h_scroll: ScrollHandle::new(),
@@ -407,6 +425,56 @@ impl ProxifierApp {
         }
     }
 
+    pub fn stop_process(&mut self, pid: u32, app_name: &str) {
+        if pid <= 1 || pid == std::process::id() {
+            self.state.push_notification(
+                NotificationKind::Warning,
+                self.lang.t(
+                    "无法停止该系统或当前 UI 进程",
+                    "Cannot stop this system or UI process",
+                ),
+            );
+            return;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            self.state.push_notification(
+                NotificationKind::Info,
+                format!(
+                    "{} {app_name} (PID {pid})",
+                    self.lang.t("已停止进程", "Stopped process")
+                ),
+            );
+        } else {
+            let err = std::io::Error::last_os_error();
+            let (kind, msg) = match err.raw_os_error() {
+                Some(libc::EPERM) => (
+                    NotificationKind::Error,
+                    format!(
+                        "{} {app_name} (PID {pid})",
+                        self.lang.t("无权限停止进程", "Permission denied stopping")
+                    ),
+                ),
+                Some(libc::ESRCH) => (
+                    NotificationKind::Warning,
+                    format!(
+                        "{app_name} (PID {pid}) {}",
+                        self.lang.t("已退出", "already exited")
+                    ),
+                ),
+                _ => (
+                    NotificationKind::Error,
+                    format!(
+                        "{} {app_name} (PID {pid}): {err}",
+                        self.lang.t("停止进程失败", "Failed to stop")
+                    ),
+                ),
+            };
+            self.state.push_notification(kind, msg);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn add_quick_app_rule(&mut self, app_name: String, action: RuleAction) {
         let label = match &action {
             RuleAction::Block => format!("Block {app_name}"),
@@ -631,7 +699,9 @@ impl ProxifierApp {
                                 .child("Proxifier Linux"),
                         )
                         .child(if connected {
-                            Tag::success().small().child(lang.t("已连接", "Connected"))
+                            Tag::color(ColorName::Green)
+                                .small()
+                                .child(lang.t("已连接", "Connected"))
                         } else {
                             Tag::danger().small().child(lang.t("未连接", "Disconnected"))
                         })
