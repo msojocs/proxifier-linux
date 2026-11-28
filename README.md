@@ -1,41 +1,129 @@
-# Proxifier for Linux
+<p align="center">
+  <img src="./packaging/desktop/proxifier-linux.svg" width="96" height="96" alt="Proxifier for Linux" />
+</p>
 
-面向 Linux 桌面的原生透明代理客户端与细粒度流量管控工具（对标 Proxifier 4），基于 **Rust + `gpui-kit` + Linux eBPF (`Aya`)** 构建。
+<h1 align="center">Proxifier for Linux</h1>
 
-完整调研与架构设计请查阅 [docs/README.md](./docs/README.md)。
+<p align="center">
+  Linux 桌面下的原生透明代理客户端，使用 Rust、eBPF (Aya) 与 GPUI 构建。
+</p>
 
-## 当前进度：Phase 4 完成（生产级增强、安全加固与发行版打包）
+---
 
-- **`crates/proxifier-common`**：`#![no_std]` 内核/用户态共享 `#[repr(C)]` 结构与常量定义（含 Kill-Switch / Leak Prevention 配置）
-- **`crates/proxifier-ebpf`**：纯 Rust eBPF 内核程序（12 个 cgroup v2 Hook：`connect4/6`、`sendmsg4/6`、`recvmsg4/6`、`getpeername4/6`、`sock_ops`、`getsockopt`、`cgroup_skb/egress|ingress`、`LpmTrie`、`RingBuf`；支持 `:53` 与 `127.0.0.53:53` 拦截及 Fail-Open / Fail-Close 切换）
-- **`crates/proxifier-core`**：TOML Profile、Proxifier `.ppx`（XML）配置导入器、自顶向下规则引擎（支持 App / Host / Port / Protocol / **UID / Cgroup v2 / Container ID**）、SOCKS5 (TCP + UDP ASSOCIATE) / SOCKS4(A) / HTTP CONNECT、`SO_BINDTODEVICE` 出站网卡绑定、代理链（Simple / Redundancy / LoadBalancing）、内置 DNS & Fake-IP 引擎、TLS SNI / HTTP Host 首包嗅探、并发 Proxy Checker、`0600` / Secret Service 凭据库
-- **`crates/proxifier-ipc`**：长度前缀 JSON over Unix Domain Socket 协议（含 `SO_PEERCRED` 权限校验、Kill-Switch 开关、配置热保存与实时事件流）
-- **`crates/proxifier-daemon`**：`proxifierd` 特权守护进程（Aya 12-Hook 加载器、`ArcSwap` 无锁热重载、`/proc/<pid>/cgroup` 容器识别、Fail-Open 自动摘除与 Leak Prevention 防泄露、TCP/UDP/DNS 透明服务）
-- **`crates/proxifier-ui`**：基于 **`gpui-kit`**（GPUI + Vulkan + Wayland/X11）的原生桌面客户端（虚拟化连接表、实时吞吐图表、规则编辑器与模拟器、代理/链管理、Proxy Checker、DNS/Fake-IP 面板、Kill-Switch 开关、暗/亮主题、`ksni` 托盘）
-- **`crates/proxifier-cli`**：`proxifier-cli` 命令行控制工具（支持 `status`/`kill-switch`/`import-ppx`/`cred`/`check`/`simulate`/`watch` 等）
-- **`crates/proxifier-run`**：`proxifier-run` 单进程树手动代理启动器（基于 cgroup v2 临时作用域与环境变量双保险）
-- **`packaging/` & `tests/`**：最小权限 `systemd` 服务、`sysusers`/`tmpfiles`、`Polkit` 策略、`.desktop` 启动器、`.deb` / `.rpm` / Arch `PKGBUILD` / Tarball 打包脚本与 Linux Network Namespace 端到端集成测试（`tests/netns_e2e.sh`）
-- **`xtask`**：一键编译 eBPF 字节码与用户态 Workspace
+在 Linux 上想给指定应用走代理，常见的方案各有痛点：`LD_PRELOAD`（如 proxychains）对 Go / Rust 静态链接程序无效；全局 TUN 模式又往往过于粗暴，很难直观地按进程、域名、端口或容器逐条分流。
 
-## 构建前置条件
+**Proxifier for Linux** 通过 Linux 内核的 `cgroup v2` eBPF Hook 直接在 socket 层接管连接，不依赖 `LD_PRELOAD`，也不必抢占系统路由表，同时提供一个轻量、原生渲染的桌面端界面来实时查看连接、流量和规则命中情况。
 
-- Linux 内核 `5.10+`，挂载 `cgroup v2`（`/sys/fs/cgroup`）
-- Linux 桌面开发依赖：`libwayland-dev`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libxcb1-dev`、`libfontconfig-dev`、`libvulkan1`
-- Rust `stable` + `nightly`（含 `rust-src` 组件）与 [`bpf-linker`](https://github.com/aya-rs/bpf-linker/releases)
+## 主要功能
 
-## 编译与运行
+- **按进程与多维条件分流**：支持按应用程序名、目标域名/IP/CIDR、端口、TCP/UDP 协议，以及 Linux 下的 UID、Cgroup 路径和容器 ID 编写自顶向下的匹配规则。
+- **多协议与代理链**：支持 SOCKS5（含 UDP ASSOCIATE）、SOCKS4/4a、HTTP CONNECT，支持串联、主备容灾（Failover）和负载均衡代理链，并可指定出站网卡（`SO_BINDTODEVICE`）。
+- **内置 DNS 与防泄露**：支持本地 DNS、代理侧 Fake-IP 以及自动切换模式；提供 Kill-Switch（Fail-Close）防泄露开关，以及无限连接循环 / 无限域名解析循环自动检测。
+- **实时监控与诊断**：桌面端提供可调列宽的实时连接表、吞吐速率图表、Proxifier 风格实时日志（支持右键复制、等级与字号切换）、规则干跑模拟器和代理连通性检测。
+- **兼容原版配置**：支持导入 Proxifier 3/4 导出的 `.ppx`（XML）配置文件，并支持中英文界面与暗/亮主题切换。
+
+## 安装
+
+可以从 GitHub [Releases](../../releases) 下载打包好的 `.deb` 安装包或 `.tar.gz` 压缩包（`main` 分支每次推送会自动更新 `preview` 预发布包，`v*` 标签会发布正式版）。
+
+以 Debian / Ubuntu 为例：
 
 ```bash
-# 1. 一键编译 eBPF 字节码 + 用户态全部二进制（含 proxifierd / proxifier-ui / proxifier-cli）
+sudo dpkg -i proxifier-linux_*.deb
+
+# 将当前用户加入 proxifier 组，以便无密码通过桌面端控制守护进程
+sudo usermod -aG proxifier "$USER"
+
+# 启动后台服务（重新登录后生效用户组权限）
+sudo systemctl enable --now proxifierd
+```
+
+安装完成后即可从应用菜单启动 **Proxifier for Linux**，或在终端运行 `proxifier-ui`。
+
+## 从源码构建
+
+### 环境要求
+
+- Linux 内核 `5.10+`，已挂载 `cgroup v2`（`/sys/fs/cgroup`）
+- Rust `stable` 与 `nightly`（需安装 `rust-src` 组件）
+- [`bpf-linker`](https://github.com/aya-rs/bpf-linker/releases)
+- 桌面构建依赖（Ubuntu / Debian）：
+
+```bash
+sudo apt-get install -y \
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libfontconfig-dev libvulkan1 pkg-config llvm
+```
+
+### 编译与运行
+
+```bash
+# 安装 nightly 工具链与 bpf-linker
+rustup toolchain install nightly --component rust-src
+cargo install bpf-linker
+
+# 编译 eBPF 字节码及全部用户态程序
 cargo xtask build
 
-# 2. 运行全部单元测试与异步集成测试
+# 运行测试
 cargo test --workspace
+```
 
-# 3. 启动守护进程与原生桌面客户端联调（无特权 dry-run 示例）
+运行方式：
+
+```bash
+# 完整模式：加载 eBPF 拦截（需要 root 或 CAP_BPF + CAP_NET_ADMIN）
+sudo target/debug/proxifierd \
+  --config config.example.toml \
+  --ebpf-path target/bpfel-unknown-none/release/proxifier-ebpf \
+  --ipc-socket /run/proxifier/daemon.sock
+
+# 启动桌面客户端（也可直接在 UI 内点击按钮拉起/重启守护进程）
+cargo run -p proxifier-ui
+```
+
+如果只想先体验界面而不加载 eBPF，可以用 `--dry-run` 模式免 root 启动：
+
+```bash
 cargo run -p proxifier-daemon -- --config config.example.toml --dry-run --ipc-socket /tmp/proxifier.sock
 cargo run -p proxifier-ui -- --socket /tmp/proxifier.sock
-
-# 4. 加载 eBPF 并启动完整透明代理守护进程（需要 CAP_BPF + CAP_NET_ADMIN 或 root）
-cargo xtask run --runner "sudo -E" -- --config config.example.toml
 ```
+
+## 命令行工具
+
+除了桌面客户端，仓库还提供两个 CLI 工具：
+
+```bash
+# 查看状态、模拟规则、检测代理或导入 .ppx
+proxifier-cli status
+proxifier-cli simulate --app curl --host api.github.com --port 443
+proxifier-cli check
+proxifier-cli import-ppx ~/profile.ppx
+
+# 仅对单条命令及其子进程启用代理
+proxifier-run --proxy socks5://127.0.0.1:7890 -- curl https://ifconfig.me
+```
+
+## 配合 Clash / sing-box 使用
+
+如果把本地的 Clash / mihomo / sing-box（例如 `127.0.0.1:7890`）作为上游代理使用，建议注意两点：
+
+1. **关闭 Clash 的 TUN 模式**，避免两个透明代理同时接管系统流量与 DNS。
+2. **给代理内核本身加一条置顶的 `Direct` 规则**（例如匹配 `mihomo; clash; sing-box`），并按需关闭内置 DNS 拦截或将 DNS 改为 `Local DNS`，防止代理进程自身的出站连接和节点解析被二次接管。
+
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `crates/proxifier-ebpf` | 纯 Rust 编写的 eBPF 内核程序（socket 拦截、直连统计、RingBuf 事件） |
+| `crates/proxifier-daemon` | `proxifierd` 后台守护进程，负责加载 eBPF、流量转发、DNS 与 IPC 服务 |
+| `crates/proxifier-core` | 规则引擎、代理协议/代理链、DNS/Fake-IP、TLS/HTTP 嗅探与 `.ppx` 导入 |
+| `crates/proxifier-ui` | 基于 `gpui-kit` 的原生桌面客户端与系统托盘 |
+| `crates/proxifier-cli` | 命令行管理工具 `proxifier-cli` |
+| `crates/proxifier-run` | 单进程树代理启动器 `proxifier-run` |
+| `packaging/` | systemd、Polkit、`.desktop`、图标及 `.deb`/`.rpm`/PKGBUILD 打包脚本 |
+| `docs/` | 详细架构设计与调研文档，见 [docs/README.md](./docs/README.md) |
+
+## License
+
+Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE).
