@@ -14,13 +14,16 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{SearchableVec, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IndexPath, Sizable, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{ProxyProtocol, RuleAction, RuleConfig, RuleProtocol};
@@ -49,9 +52,12 @@ pub struct ProxifierApp {
     pub set_outbound_iface: Entity<InputState>,
     pub set_connect_timeout: Entity<InputState>,
 
-    // Connections filters
+    // Connections filters & table layout
     pub conn_search: Entity<InputState>,
     pub conn_active_only: bool,
+    pub conn_col_widths: [f32; 8],
+    pub conn_resizing_col: Option<(usize, f32, f32)>,
+    pub conn_h_scroll: ScrollHandle,
 
     // Rules editor & simulator inputs
     pub sim_app: Entity<InputState>,
@@ -68,7 +74,7 @@ pub struct ProxifierApp {
     pub new_rule_uids: Entity<InputState>,
     pub new_rule_cgroups: Entity<InputState>,
     pub new_rule_containers: Entity<InputState>,
-    pub new_rule_action_idx: usize,
+    pub new_rule_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub ppx_import_path: Entity<InputState>,
     pub running_apps_picker: Vec<String>,
     pub show_app_picker: bool,
@@ -81,8 +87,10 @@ pub struct ProxifierApp {
     pub new_proxy_cred_ref: Entity<InputState>,
     pub new_proxy_proto: ProxyProtocol,
 
-    // Logs filter
+    // Logs filter & scroll handles
     pub log_level_filter: Option<String>,
+    pub dock_log_scroll: ScrollHandle,
+    pub logs_list_scroll: UniformListScrollHandle,
 }
 
 impl ProxifierApp {
@@ -92,6 +100,7 @@ impl ProxifierApp {
         bridge: IpcBridgeHandle,
         updates_rx: std_mpsc::Receiver<BridgeUpdate>,
         tray: Option<TrayHandles>,
+        initial_lang: Lang,
         dark_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -132,6 +141,11 @@ impl ProxifierApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Cgroups (e.g. */docker-*.scope)"));
         let new_rule_containers =
             cx.new(|cx| InputState::new(window, cx).placeholder("Container IDs (opt)"));
+        let new_rule_action_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> =
+                vec![SharedString::from("Direct"), SharedString::from("Block")].into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
         let ppx_import_path = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Path to Proxifier .ppx XML file...")
         });
@@ -145,11 +159,18 @@ impl ProxifierApp {
         let new_proxy_cred_ref =
             cx.new(|cx| InputState::new(window, cx).placeholder("Credential Ref (opt)"));
 
-        // Intercept WM close (Alt+F4 / close button) to minimize to system tray when tray is active.
+        // Intercept WM close (Alt+F4 / close button): minimize to tray when active,
+        // or stop interception & clean up local daemon before exiting when `--no-tray`.
         if tray.is_some() {
             window.on_window_should_close(cx, |window, _cx| {
                 window.minimize_window();
                 false
+            });
+        } else {
+            let bridge_for_close = bridge.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                bridge_for_close.shutdown_blocking(Duration::from_millis(1500));
+                true
             });
         }
 
@@ -202,7 +223,7 @@ impl ProxifierApp {
             tray,
             active_tab: NavTab::Connections,
             active_modal: None,
-            lang: Lang::detect(),
+            lang: initial_lang,
             bottom_dock_open: true,
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
@@ -211,6 +232,9 @@ impl ProxifierApp {
             set_connect_timeout,
             conn_search,
             conn_active_only: false,
+            conn_col_widths: connections::DEFAULT_COL_WIDTHS,
+            conn_resizing_col: None,
+            conn_h_scroll: ScrollHandle::new(),
             sim_app,
             sim_host,
             sim_port,
@@ -224,7 +248,7 @@ impl ProxifierApp {
             new_rule_uids,
             new_rule_cgroups,
             new_rule_containers,
-            new_rule_action_idx: 0,
+            new_rule_action_select,
             ppx_import_path,
             running_apps_picker: Vec::new(),
             show_app_picker: false,
@@ -235,6 +259,8 @@ impl ProxifierApp {
             new_proxy_cred_ref,
             new_proxy_proto: ProxyProtocol::Socks5,
             log_level_filter: None,
+            dock_log_scroll: ScrollHandle::new(),
+            logs_list_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -271,12 +297,12 @@ impl ProxifierApp {
                 self.state.connected = true;
                 self.state.last_error = None;
                 if let Some(ref tray) = self.tray {
-                    tray.enabled.store(status.enabled, Ordering::Relaxed);
+                    tray.set_enabled(status.enabled);
                 }
                 self.state.status = Some(status);
                 self.state.profile = Some(*profile);
                 self.state.health = health;
-                self.state.connections = connections;
+                self.state.load_connections_snapshot(connections);
                 self.state.traffic_samples.clear();
                 for s in traffic_history.into_iter().take(MAX_UI_TRAFFIC_SAMPLES) {
                     self.state.traffic_samples.push_back(s);
@@ -286,9 +312,14 @@ impl ProxifierApp {
                 for l in logs.into_iter().take(MAX_UI_LOGS) {
                     self.state.logs.push_back(l);
                 }
+                self.scroll_logs_to_bottom();
             }
             BridgeUpdate::Event(ev) => {
+                let is_log = matches!(ev, proxifier_ipc::DaemonEvent::Log { .. });
                 self.state.apply_event(ev);
+                if is_log {
+                    self.scroll_logs_to_bottom();
+                }
             }
             BridgeUpdate::Ack(msg) => {
                 self.state.toast = Some(msg.clone());
@@ -324,6 +355,14 @@ impl ProxifierApp {
             BridgeUpdate::FakeIpEntries(entries) => {
                 self.state.fake_ip_entries = entries;
             }
+        }
+    }
+
+    fn scroll_logs_to_bottom(&self) {
+        self.dock_log_scroll.scroll_to_bottom();
+        if !self.state.logs.is_empty() {
+            self.logs_list_scroll
+                .scroll_to_item(self.state.logs.len().saturating_sub(1), ScrollStrategy::Bottom);
         }
     }
 
@@ -371,7 +410,8 @@ impl ProxifierApp {
         cx: &mut Context<Self>,
     ) {
         self.show_app_picker = false;
-        if let Some(idx) = edit_idx
+        let actions = self.available_rule_actions();
+        let selected_idx = if let Some(idx) = edit_idx
             && let Some(rule) = self
                 .state
                 .profile
@@ -398,11 +438,10 @@ impl ProxifierApp {
             self.new_rule_containers.update(cx, |s, cx| {
                 s.set_value(rule.container_ids.join("; "), window, cx)
             });
-            let actions = self.available_rule_actions();
-            self.new_rule_action_idx = actions
+            actions
                 .iter()
                 .position(|(_, a)| a == &rule.action)
-                .unwrap_or(0);
+                .unwrap_or(0)
         } else {
             self.new_rule_name
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -418,8 +457,17 @@ impl ProxifierApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_rule_containers
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.new_rule_action_idx = 0;
-        }
+            0
+        };
+        let action_items: SearchableVec<SharedString> = actions
+            .into_iter()
+            .map(|(label, _)| SharedString::from(label))
+            .collect::<Vec<_>>()
+            .into();
+        self.new_rule_action_select.update(cx, |state, cx| {
+            state.set_items(action_items, window, cx);
+            state.set_selected_index(Some(IndexPath::default().row(selected_idx)), window, cx);
+        });
         self.active_modal = Some(ActiveModal::RuleEditor(edit_idx));
         cx.notify();
     }
@@ -534,6 +582,8 @@ impl ProxifierApp {
                     );
                     cx.notify();
                 } else {
+                    this.bridge
+                        .shutdown_blocking(Duration::from_millis(1500));
                     window.remove_window();
                 }
             },
@@ -582,7 +632,7 @@ impl ProxifierApp {
                                         st.enabled = next;
                                     }
                                     if let Some(ref tray) = this.tray {
-                                        tray.enabled.store(next, Ordering::Relaxed);
+                                        tray.set_enabled(next);
                                     }
                                     this.bridge.send(UiCommand::SetEnabled(next));
                                     cx.notify();
@@ -659,6 +709,9 @@ impl ProxifierApp {
                                 .label(lang.badge())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.lang = this.lang.toggle();
+                                    if let Some(ref tray) = this.tray {
+                                        tray.set_lang(this.lang);
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -744,15 +797,28 @@ impl ProxifierApp {
         ];
 
         let ebpf_status = match &self.state.status {
-            Some(s) if s.ebpf_attached => ("eBPF: Attached (12 hooks)", theme.success),
-            Some(_) => ("eBPF: Dry-Run Mode", theme.warning),
-            None => ("eBPF: Offline", theme.danger),
+            Some(s) if s.ebpf_attached => (
+                lang.t("eBPF: 已挂载 (12 钩子)", "eBPF: Attached (12 hooks)"),
+                theme.success,
+            ),
+            Some(_) => (
+                lang.t("eBPF: 预览模式 (Dry-Run)", "eBPF: Dry-Run Mode"),
+                theme.warning,
+            ),
+            None => (lang.t("eBPF: 未连接", "eBPF: Offline"), theme.danger),
         };
         let dns_status = self
             .state
             .status
             .as_ref()
-            .map(|s| format!("DNS: {:?} (proxy={})", s.dns_mode, s.effective_proxy_dns))
+            .map(|s| {
+                format!(
+                    "DNS: {:?} ({}={})",
+                    s.dns_mode,
+                    lang.t("代理", "proxy"),
+                    s.effective_proxy_dns
+                )
+            })
             .unwrap_or_else(|| "DNS: --".into());
 
         v_flex()
@@ -765,7 +831,9 @@ impl ProxifierApp {
             .p_2()
             .child(
                 v_flex()
+                    .flex_1()
                     .gap_1()
+                    .overflow_y_scrollbar()
                     .children(nav_items.into_iter().map(|(tab, label, badge)| {
                         let selected = self.active_tab == tab;
                         let bg = if selected {
@@ -855,7 +923,7 @@ impl ProxifierApp {
                             .cursor_pointer()
                             .xsmall()
                             .outline()
-                            .label("Reconnect / Sync")
+                            .label(lang.t("重连 / 同步", "Reconnect / Sync"))
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.bridge.send(UiCommand::RefreshAll);
                             })),
@@ -1028,6 +1096,7 @@ impl ProxifierApp {
             return None;
         }
         let theme = cx.theme().clone();
+        let lang = self.lang;
         let items = self.state.notifications.clone();
 
         Some(
@@ -1040,12 +1109,19 @@ impl ProxifierApp {
                 .children(items.into_iter().map(|n| {
                     let nid = n.id;
                     let (badge, accent_border) = match n.kind {
-                        NotificationKind::Success => (Tag::success().xsmall().child("OK"), theme.success),
-                        NotificationKind::Error => (Tag::danger().xsmall().child("ERR"), theme.danger),
-                        NotificationKind::Warning => {
-                            (Tag::warning().xsmall().child("WARN"), theme.warning)
+                        NotificationKind::Success => {
+                            (Tag::success().xsmall().child(lang.t("成功", "OK")), theme.success)
                         }
-                        NotificationKind::Info => (Tag::info().xsmall().child("INFO"), theme.primary),
+                        NotificationKind::Error => {
+                            (Tag::danger().xsmall().child(lang.t("错误", "ERR")), theme.danger)
+                        }
+                        NotificationKind::Warning => (
+                            Tag::warning().xsmall().child(lang.t("警告", "WARN")),
+                            theme.warning,
+                        ),
+                        NotificationKind::Info => {
+                            (Tag::info().xsmall().child(lang.t("提示", "INFO")), theme.primary)
+                        }
                     };
 
                     h_flex()
@@ -1183,6 +1259,7 @@ impl ProxifierApp {
 impl Render for ProxifierApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let lang = self.lang;
         let active_page = match self.active_tab {
             NavTab::Connections => connections::render(self, cx).into_any_element(),
             NavTab::Traffic => traffic::render(self, cx).into_any_element(),
@@ -1220,14 +1297,14 @@ impl Render for ProxifierApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Bottom Dock collapsed"),
+                                .child(lang.t("底部面板已折叠", "Bottom Dock collapsed")),
                         )
                         .child(
                             Button::new("dock-reopen")
                                 .cursor_pointer()
                                 .xsmall()
                                 .ghost()
-                                .label("Expand Graph / Logs")
+                                .label(lang.t("展开流量图 / 日志", "Expand Graph / Logs"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.bottom_dock_open = true;
                                     cx.notify();
@@ -1242,6 +1319,27 @@ impl Render for ProxifierApp {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((col_idx, start_x, start_w)) = this.conn_resizing_col {
+                    if !ev.dragging() {
+                        this.conn_resizing_col = None;
+                        cx.notify();
+                        return;
+                    }
+                    let delta = f32::from(ev.position.x) - start_x;
+                    let min_w = connections::MIN_COL_WIDTHS[col_idx];
+                    this.conn_col_widths[col_idx] = (start_w + delta).clamp(min_w, 800.0);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.conn_resizing_col.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_header(cx))
             .children(self.render_banner(cx))
             .child(

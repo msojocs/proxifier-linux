@@ -44,6 +44,7 @@ pub enum UiCommand {
     },
     KillConnection(u64),
     RefreshDnsCache,
+    Shutdown(std_mpsc::SyncSender<()>),
 }
 
 /// Messages pushed from the background Tokio IPC bridge back to the GPUI UI thread.
@@ -82,6 +83,15 @@ pub struct IpcBridgeHandle {
 impl IpcBridgeHandle {
     pub fn send(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Stops interception on the connected daemon, terminates any UI-managed local daemon,
+    /// and waits up to `timeout` for completion before exiting the UI process.
+    pub fn shutdown_blocking(&self, timeout: Duration) {
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
+        if self.cmd_tx.send(UiCommand::Shutdown(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(timeout);
+        }
     }
 }
 
@@ -143,6 +153,25 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                                 launch_daemon(dry_run, target_socket, sock_tx_clone, child_slot, tx)
                                     .await;
                             });
+                        }
+                        UiCommand::Shutdown(done_tx) => {
+                            let sock = sock_rx.borrow().clone();
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                if let Ok(mut client) = IpcClient::connect(&sock).await {
+                                    let _ = client
+                                        .request(&IpcRequest::SetEnabled { enabled: false })
+                                        .await;
+                                }
+                            })
+                            .await;
+                            if let Ok(mut guard) = managed_child.lock()
+                                && let Some(mut child) = guard.take()
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            let _ = done_tx.send(());
+                            break;
                         }
                         other => {
                             let sock = sock_rx.borrow().clone();
@@ -778,7 +807,10 @@ async fn execute_command(
             }
             _ => {}
         },
-        UiCommand::RefreshAll | UiCommand::SwitchSocket(_) | UiCommand::StartDaemon { .. } => {
+        UiCommand::RefreshAll
+        | UiCommand::SwitchSocket(_)
+        | UiCommand::StartDaemon { .. }
+        | UiCommand::Shutdown(_) => {
             unreachable!()
         }
     }

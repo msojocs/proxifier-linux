@@ -98,6 +98,8 @@ pub struct UiState {
     pub profile: Option<ProfileConfig>,
     pub health: Vec<ProxyHealthSnapshot>,
     pub connections: Vec<ConnectionSnapshot>,
+    closed_app_stats: HashMap<String, (u64, u64, u64)>,
+    closed_via_stats: HashMap<String, (u64, u64, u64)>,
     pub traffic_samples: VecDeque<TrafficSample>,
     pub fake_ip_entries: Vec<FakeIpEntry>,
     pub logs: VecDeque<LogEntry>,
@@ -119,6 +121,8 @@ impl UiState {
             profile: None,
             health: Vec::new(),
             connections: Vec::new(),
+            closed_app_stats: HashMap::new(),
+            closed_via_stats: HashMap::new(),
             traffic_samples: VecDeque::with_capacity(MAX_UI_TRAFFIC_SAMPLES),
             fake_ip_entries: Vec::new(),
             logs: VecDeque::with_capacity(256),
@@ -160,9 +164,66 @@ impl UiState {
         self.notifications.len() != before
     }
 
+    pub fn track_direct_stats_enabled(&self) -> bool {
+        self.profile
+            .as_ref()
+            .map(|p| p.daemon.track_direct_stats)
+            .unwrap_or(true)
+    }
+
+    /// Replaces `self.connections` from a daemon snapshot: closed connections are folded into
+    /// cumulative traffic stats instead of staying in the live list, and direct connections are
+    /// dropped when `track_direct_stats` is disabled.
+    pub fn load_connections_snapshot(&mut self, incoming: Vec<ConnectionSnapshot>) {
+        let track_direct = self.track_direct_stats_enabled();
+        self.connections.clear();
+        self.closed_app_stats.clear();
+        self.closed_via_stats.clear();
+        for conn in incoming {
+            if !track_direct && is_direct_connection(&conn) {
+                continue;
+            }
+            if conn.status == ConnectionStatus::Closed {
+                self.record_closed_stats(&conn.app_name, &conn.via, conn.tx_bytes, conn.rx_bytes);
+            } else {
+                self.connections.push(conn);
+            }
+        }
+        self.recompute_active_count();
+    }
+
+    /// Immediately removes all direct connections and direct stats from UI state.
+    pub fn prune_direct_connections(&mut self) {
+        self.connections.retain(|c| !is_direct_connection(c));
+        self.closed_via_stats
+            .retain(|via, _| !is_direct_via(via));
+        self.recompute_active_count();
+    }
+
+    fn record_closed_stats(&mut self, app_name: &str, via: &str, tx_bytes: u64, rx_bytes: u64) {
+        let app_entry = self
+            .closed_app_stats
+            .entry(app_name.to_string())
+            .or_insert((0, 0, 0));
+        app_entry.0 += 1;
+        app_entry.1 = app_entry.1.saturating_add(tx_bytes);
+        app_entry.2 = app_entry.2.saturating_add(rx_bytes);
+
+        let via_entry = self
+            .closed_via_stats
+            .entry(via.to_string())
+            .or_insert((0, 0, 0));
+        via_entry.0 += 1;
+        via_entry.1 = via_entry.1.saturating_add(tx_bytes);
+        via_entry.2 = via_entry.2.saturating_add(rx_bytes);
+    }
+
     pub fn apply_event(&mut self, ev: DaemonEvent) {
         match ev {
             DaemonEvent::ConnectionOpened(snap) => {
+                if !self.track_direct_stats_enabled() && is_direct_connection(&snap) {
+                    return;
+                }
                 if let Some(existing) = self
                     .connections
                     .iter_mut()
@@ -191,12 +252,18 @@ impl UiState {
                 conn_id,
                 tx_bytes,
                 rx_bytes,
-                status,
+                status: _,
             } => {
-                if let Some(c) = self.connections.iter_mut().find(|c| c.conn_id == conn_id) {
-                    c.tx_bytes = tx_bytes;
-                    c.rx_bytes = rx_bytes;
-                    c.status = status;
+                if let Some(pos) = self.connections.iter().position(|c| c.conn_id == conn_id) {
+                    let removed = self.connections.remove(pos);
+                    if self.track_direct_stats_enabled() || !is_direct_connection(&removed) {
+                        self.record_closed_stats(
+                            &removed.app_name,
+                            &removed.via,
+                            tx_bytes,
+                            rx_bytes,
+                        );
+                    }
                 }
                 self.recompute_active_count();
             }
@@ -244,10 +311,14 @@ impl UiState {
     /// Returns filtered indices into `self.connections` matching search query and active-only flag.
     pub fn filtered_connection_indices(&self, query: &str, active_only: bool) -> Vec<usize> {
         let q = query.trim().to_ascii_lowercase();
+        let track_direct = self.track_direct_stats_enabled();
         self.connections
             .iter()
             .enumerate()
             .filter(|(_, c)| {
+                if !track_direct && is_direct_connection(c) {
+                    return false;
+                }
                 if active_only && c.status != ConnectionStatus::Active {
                     return false;
                 }
@@ -269,8 +340,24 @@ impl UiState {
 
     /// Aggregates traffic and connection counts grouped by application name.
     pub fn app_statistics(&self) -> Vec<AppStatRow> {
+        let track_direct = self.track_direct_stats_enabled();
         let mut map: HashMap<String, AppStatRow> = HashMap::new();
+        for (app_name, &(conns, tx, rx)) in &self.closed_app_stats {
+            map.insert(
+                app_name.clone(),
+                AppStatRow {
+                    app_name: app_name.clone(),
+                    total_conns: conns,
+                    active_conns: 0,
+                    tx_bytes: tx,
+                    rx_bytes: rx,
+                },
+            );
+        }
         for c in &self.connections {
+            if !track_direct && is_direct_connection(c) {
+                continue;
+            }
             let entry = map
                 .entry(c.app_name.clone())
                 .or_insert_with(|| AppStatRow {
@@ -298,8 +385,26 @@ impl UiState {
 
     /// Aggregates traffic and connection counts grouped by proxy / route (`via`).
     pub fn via_statistics(&self) -> Vec<ViaStatRow> {
+        let track_direct = self.track_direct_stats_enabled();
         let mut map: HashMap<String, ViaStatRow> = HashMap::new();
+        for (via, &(conns, tx, rx)) in &self.closed_via_stats {
+            if !track_direct && is_direct_via(via) {
+                continue;
+            }
+            map.insert(
+                via.clone(),
+                ViaStatRow {
+                    via: via.clone(),
+                    total_conns: conns,
+                    tx_bytes: tx,
+                    rx_bytes: rx,
+                },
+            );
+        }
         for c in &self.connections {
+            if !track_direct && is_direct_connection(c) {
+                continue;
+            }
             let entry = map.entry(c.via.clone()).or_insert_with(|| ViaStatRow {
                 via: c.via.clone(),
                 total_conns: 0,
@@ -330,6 +435,14 @@ impl UiState {
     }
 }
 
+pub fn is_direct_via(via: &str) -> bool {
+    via == "Direct" || via.starts_with("Direct (")
+}
+
+pub fn is_direct_connection(conn: &ConnectionSnapshot) -> bool {
+    is_direct_via(&conn.via)
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -348,6 +461,25 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub fn format_rate(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
+}
+
+/// Formats a millisecond UNIX timestamp in classic Proxifier local time format: `[MM.DD HH:MM:SS]`.
+pub fn format_log_timestamp(timestamp_ms: u64) -> String {
+    let secs = (timestamp_ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!(
+            "[{:02}.{:02} {:02}:{:02}:{:02}]",
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        format!("[{timestamp_ms}]")
+    }
 }
 
 /// Scans `/proc` for unique running process names (up to `limit`) for the
@@ -427,8 +559,11 @@ mod tests {
             status: ConnectionStatus::Closed,
         });
 
-        assert_eq!(st.filtered_connection_indices("github", false), vec![1]);
+        assert_eq!(st.filtered_connection_indices("github", false), vec![0]);
         assert_eq!(st.filtered_connection_indices("", true).len(), 1);
+        // Closed connection should be auto-removed from live connections list
+        assert_eq!(st.connections.len(), 1);
+        assert_eq!(st.connections[0].conn_id, 1);
 
         let app_stats = st.app_statistics();
         assert_eq!(app_stats[0].app_name, "firefox");
@@ -438,6 +573,50 @@ mod tests {
 
         let via_stats = st.via_statistics();
         assert_eq!(via_stats[0].via, "local-socks5");
+    }
+
+    #[test]
+    fn hides_direct_connections_when_tracking_disabled() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        let mut prof = ProfileConfig::from_toml_str("").expect("default profile parses");
+        prof.daemon.track_direct_stats = true;
+        st.profile = Some(prof);
+
+        st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
+            1,
+            "firefox",
+            Some("github.com"),
+            "local-socks5",
+            100,
+            200,
+        )));
+        st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
+            2,
+            "curl",
+            Some("example.com"),
+            "Direct (kernel)",
+            50,
+            60,
+        )));
+        assert_eq!(st.connections.len(), 2);
+
+        if let Some(ref mut p) = st.profile {
+            p.daemon.track_direct_stats = false;
+        }
+        st.prune_direct_connections();
+        assert_eq!(st.connections.len(), 1);
+        assert_eq!(st.connections[0].via, "local-socks5");
+
+        // New direct events should be ignored while disabled
+        st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
+            3,
+            "wget",
+            Some("example.org"),
+            "Direct",
+            10,
+            20,
+        )));
+        assert_eq!(st.connections.len(), 1);
     }
 
     #[test]

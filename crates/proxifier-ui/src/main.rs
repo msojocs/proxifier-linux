@@ -11,6 +11,7 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
 use tracing_subscriber::EnvFilter;
 
+use crate::i18n::Lang;
 use crate::ipc_bridge::spawn_ipc_bridge;
 use crate::tray::spawn_system_tray;
 use crate::views::ProxifierApp;
@@ -45,11 +46,12 @@ fn main() {
         .with_target(false)
         .init();
 
+    let initial_lang = Lang::detect();
     let (bridge, updates_rx) = spawn_ipc_bridge(cli.socket.clone());
     let tray_handles = if cli.no_tray {
         None
     } else {
-        Some(spawn_system_tray(bridge.clone()))
+        Some(spawn_system_tray(bridge.clone(), initial_lang))
     };
 
     let socket_display = cli.socket.display().to_string();
@@ -83,6 +85,7 @@ fn main() {
                         bridge,
                         updates_rx,
                         tray_handles,
+                        initial_lang,
                         initial_mode == ThemeMode::Dark,
                         window,
                         cx,

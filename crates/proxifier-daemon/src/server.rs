@@ -15,7 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::state::{now_ms, DaemonContext};
+use crate::state::{
+    format_proxifier_bytes, format_proxifier_lifetime, format_proxy_endpoint, now_ms, DaemonContext,
+};
 
 pub struct BoundListeners {
     pub v4: TcpListener,
@@ -173,6 +175,15 @@ async fn handle_connection(
         };
         ctx.connections.record_immediate(snap.clone());
         ctx.emit(DaemonEvent::ConnectionOpened(snap));
+        ctx.push_log(
+            "WARN",
+            format!(
+                "{} - {} blocked by rule \"{}\"",
+                proc_info.display_name(),
+                proxy_target,
+                rule_match.rule_name
+            ),
+        );
         info!(
             app = proc_info.display_name(),
             pid = meta.pid,
@@ -259,64 +270,114 @@ async fn handle_connection(
             };
             ctx.connections.record_immediate(snap.clone());
             ctx.emit(DaemonEvent::ConnectionOpened(snap));
+            ctx.push_log(
+                "ERROR",
+                format!(
+                    "{} - {} error : {err}",
+                    proc_info.display_name(),
+                    proxy_target
+                ),
+            );
             return Err(err);
         }
     };
 
-    let (kill_tx, kill_rx) = oneshot::channel::<()>();
-    let snap = ConnectionSnapshot {
-        conn_id,
-        pid: meta.pid,
-        app_name: proc_info.display_name().to_string(),
-        exe_path: proc_info.exe_path.clone(),
-        protocol: RuleProtocol::Tcp,
-        dst_ip: orig_dst.ip().to_string(),
-        dst_host: dst_host_owned.clone(),
-        dst_port: orig_dst.port(),
-        rule_name: rule_match.rule_name.clone(),
-        via: via.clone(),
-        status: ConnectionStatus::Active,
-        tx_bytes: 0,
-        rx_bytes: 0,
-        started_at_ms: now_ms(),
-        kernel_fast_path: false,
-    };
-    ctx.connections
-        .register_active(snap.clone(), Some(kill_tx), None);
-    ctx.emit(DaemonEvent::ConnectionOpened(snap));
+    let is_direct = matches!(rule_match.action, RuleAction::Direct);
+    let record_conn = !is_direct || rt.profile.daemon.track_direct_stats;
+    let started_at_ms = now_ms();
 
-    info!(
-        conn_id,
-        app = proc_info.display_name(),
-        pid = meta.pid,
-        target = %proxy_target,
-        rule = %rule_match.rule_name,
-        via = %via,
-        "TCP connection established"
-    );
+    let (tx, rx, status) = if record_conn {
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let snap = ConnectionSnapshot {
+            conn_id,
+            pid: meta.pid,
+            app_name: proc_info.display_name().to_string(),
+            exe_path: proc_info.exe_path.clone(),
+            protocol: RuleProtocol::Tcp,
+            dst_ip: orig_dst.ip().to_string(),
+            dst_host: dst_host_owned.clone(),
+            dst_port: orig_dst.port(),
+            rule_name: rule_match.rule_name.clone(),
+            via: via.clone(),
+            status: ConnectionStatus::Active,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            started_at_ms,
+            kernel_fast_path: false,
+        };
+        ctx.connections
+            .register_active(snap.clone(), Some(kill_tx), None);
+        ctx.emit(DaemonEvent::ConnectionOpened(snap));
 
-    let (tx, rx, status) = tokio::select! {
-        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
-            match res {
-                Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
-                Err(_) => (0, 0, ConnectionStatus::Error),
+        let open_desc = if is_direct {
+            format!("{} - {} open directly", proc_info.display_name(), proxy_target)
+        } else if let Some(proxy_cfg) = rt.profile.find_proxy(&via) {
+            format!(
+                "{} - {} open through proxy {}",
+                proc_info.display_name(),
+                proxy_target,
+                format_proxy_endpoint(proxy_cfg)
+            )
+        } else {
+            format!(
+                "{} - {} open through proxy {via}",
+                proc_info.display_name(),
+                proxy_target
+            )
+        };
+        ctx.push_log("INFO", open_desc);
+
+        info!(
+            conn_id,
+            app = proc_info.display_name(),
+            pid = meta.pid,
+            target = %proxy_target,
+            rule = %rule_match.rule_name,
+            via = %via,
+            "TCP connection established"
+        );
+
+        tokio::select! {
+            res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                match res {
+                    Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
+                    Err(_) => (0, 0, ConnectionStatus::Error),
+                }
+            }
+            _ = kill_rx => {
+                info!(conn_id, "connection forcibly killed via IPC");
+                (0, 0, ConnectionStatus::Closed)
             }
         }
-        _ = kill_rx => {
-            info!(conn_id, "connection forcibly killed via IPC");
-            (0, 0, ConnectionStatus::Closed)
+    } else {
+        match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+            Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
+            Err(_) => (0, 0, ConnectionStatus::Error),
         }
     };
 
-    let is_direct = matches!(rule_match.action, RuleAction::Direct);
-    ctx.record_traffic_bytes(tx, rx, is_direct);
-    ctx.connections.close_by_id(conn_id, tx, rx, status);
-    ctx.emit(DaemonEvent::ConnectionClosed {
-        conn_id,
-        tx_bytes: tx,
-        rx_bytes: rx,
-        status,
-    });
+    if record_conn {
+        ctx.record_traffic_bytes(tx, rx, is_direct);
+        ctx.connections.close_by_id(conn_id, tx, rx, status);
+        ctx.emit(DaemonEvent::ConnectionClosed {
+            conn_id,
+            tx_bytes: tx,
+            rx_bytes: rx,
+            status,
+        });
+        let lifetime = format_proxifier_lifetime(now_ms().saturating_sub(started_at_ms));
+        ctx.push_log(
+            "INFO",
+            format!(
+                "{} - {} close, {} sent, {} received, lifetime {}",
+                proc_info.display_name(),
+                proxy_target,
+                format_proxifier_bytes(tx),
+                format_proxifier_bytes(rx),
+                lifetime
+            ),
+        );
+    }
     debug!(conn_id, tx_bytes = tx, rx_bytes = rx, status = ?status, "TCP connection closed");
     Ok(())
 }

@@ -1,5 +1,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::Select;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -109,6 +111,7 @@ pub fn render_overlay(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) ->
                 v_flex()
                     .w(px(width))
                     .max_w(px(900.0))
+                    .max_h(gpui_kit::relative(0.85))
                     .rounded_lg()
                     .border_1()
                     .border_color(theme.border)
@@ -122,6 +125,7 @@ pub fn render_overlay(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) ->
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .px_4()
                             .py_3()
                             .items_center()
@@ -147,7 +151,14 @@ pub fn render_overlay(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) ->
                                     })),
                             ),
                     )
-                    .child(div().w_full().p_4().child(body)),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .p_4()
+                            .overflow_y_scrollbar()
+                            .child(body),
+                    ),
             )
             .into_any_element(),
     )
@@ -160,12 +171,6 @@ fn render_rule_editor_body(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let lang = app.lang;
-    let actions = app.available_rule_actions();
-    let action_idx = app.new_rule_action_idx % actions.len().max(1);
-    let selected_action_label = actions
-        .get(action_idx)
-        .map(|(l, _)| l.clone())
-        .unwrap_or_else(|| "Direct".into());
 
     v_flex()
         .gap_3()
@@ -327,16 +332,11 @@ fn render_rule_editor_body(
                         .child(lang.t("执行动作:", "Action:")),
                 )
                 .child(
-                    Button::new("modal-rule-action-cycle")
-                        .cursor_pointer()
-                        .small()
-                        .secondary()
-                        .label(selected_action_label)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let len = this.available_rule_actions().len().max(1);
-                            this.new_rule_action_idx = (this.new_rule_action_idx + 1) % len;
-                            cx.notify();
-                        })),
+                    div().flex_1().child(
+                        Select::new(&app.new_rule_action_select)
+                            .small()
+                            .placeholder(lang.t("选择执行动作", "Select action")),
+                    ),
                 ),
         )
         .child(
@@ -381,9 +381,19 @@ fn render_rule_editor_body(
                                 name_raw.trim().to_string()
                             };
                             let actions = this.available_rule_actions();
-                            let action = actions
-                                .get(this.new_rule_action_idx % actions.len().max(1))
-                                .map(|(_, a)| a.clone())
+                            let selected_label = this
+                                .new_rule_action_select
+                                .read(cx)
+                                .selected_value()
+                                .cloned();
+                            let action = selected_label
+                                .as_deref()
+                                .and_then(|label| {
+                                    actions
+                                        .iter()
+                                        .find(|(l, _)| l == label)
+                                        .map(|(_, a)| a.clone())
+                                })
                                 .unwrap_or(RuleAction::Direct);
 
                             let existing_enabled = edit_idx
@@ -880,9 +890,10 @@ fn render_proxy_checker_body(
             v_flex()
                 .gap_2()
                 .max_h(px(360.0))
-                .overflow_hidden()
+                .overflow_y_scrollbar()
                 .children(app.state.checker_results.iter().map(|r| {
                     v_flex()
+                        .flex_shrink_0()
                         .gap_1()
                         .p_2()
                         .rounded_sm()

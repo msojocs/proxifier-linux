@@ -1,4 +1,5 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::{
@@ -111,6 +112,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .flex_1()
                                 .p_2()
                                 .gap_2()
+                                .overflow_y_scrollbar()
                                 .children(proxies.into_iter().enumerate().map(|(idx, p)| {
                                     let pid = p.id.clone();
                                     let pid_test = pid.clone();
@@ -129,6 +131,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
 
                                     h_flex()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .p_2()
                                         .gap_2()
                                         .items_center()
@@ -268,9 +271,11 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .flex_1()
                                 .p_2()
                                 .gap_2()
+                                .overflow_y_scrollbar()
                                 .children(chains.into_iter().enumerate().map(|(c_idx, chain)| {
                                     v_flex()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .p_2()
                                         .gap_2()
                                         .rounded_md()

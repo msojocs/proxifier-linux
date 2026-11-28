@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{MenuItem, Tray};
 use tracing::{debug, info};
 
+use crate::i18n::Lang;
 use crate::ipc_bridge::{IpcBridgeHandle, UiCommand};
 
 /// Shared atomic handles connecting the `ksni` system tray thread with the GPUI main window.
@@ -13,6 +14,28 @@ use crate::ipc_bridge::{IpcBridgeHandle, UiCommand};
 pub struct TrayHandles {
     pub enabled: Arc<AtomicBool>,
     pub show_window_requested: Arc<AtomicBool>,
+    lang_is_zh: Arc<AtomicBool>,
+    refresh_tx: mpsc::Sender<()>,
+}
+
+impl TrayHandles {
+    pub fn lang(&self) -> Lang {
+        if self.lang_is_zh.load(Ordering::Relaxed) {
+            Lang::Zh
+        } else {
+            Lang::En
+        }
+    }
+
+    pub fn set_lang(&self, lang: Lang) {
+        self.lang_is_zh.store(lang == Lang::Zh, Ordering::Relaxed);
+        let _ = self.refresh_tx.send(());
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        let _ = self.refresh_tx.send(());
+    }
 }
 
 struct ProxifierTray {
@@ -46,9 +69,10 @@ impl Tray for ProxifierTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let is_enabled = self.handles.enabled.load(Ordering::Relaxed);
+        let lang = self.handles.lang();
         vec![
             StandardItem {
-                label: "Show Proxifier Window / 显示主窗口".into(),
+                label: lang.t("显示主窗口", "Show Proxifier Window").into(),
                 activate: Box::new(|this: &mut Self| {
                     this.handles
                         .show_window_requested
@@ -59,7 +83,7 @@ impl Tray for ProxifierTray {
             .into(),
             MenuItem::Separator,
             CheckmarkItem {
-                label: "Enable Interception / 启用拦截".into(),
+                label: lang.t("启用拦截", "Enable Interception").into(),
                 checked: is_enabled,
                 activate: Box::new(|this: &mut Self| {
                     let next = !this.handles.enabled.load(Ordering::Relaxed);
@@ -70,7 +94,7 @@ impl Tray for ProxifierTray {
             }
             .into(),
             StandardItem {
-                label: "Reload Active Profile / 重载配置".into(),
+                label: lang.t("重载配置", "Reload Active Profile").into(),
                 activate: Box::new(|this: &mut Self| {
                     this.bridge.send(UiCommand::ReloadProfile);
                 }),
@@ -79,8 +103,11 @@ impl Tray for ProxifierTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit Proxifier UI / 退出".into(),
-                activate: Box::new(|_: &mut Self| {
+                label: lang.t("退出", "Quit Proxifier UI").into(),
+                activate: Box::new(|this: &mut Self| {
+                    this.handles.enabled.store(false, Ordering::Relaxed);
+                    this.bridge
+                        .shutdown_blocking(std::time::Duration::from_millis(1500));
                     std::process::exit(0);
                 }),
                 ..Default::default()
@@ -92,10 +119,13 @@ impl Tray for ProxifierTray {
 
 /// Spawns a Linux StatusNotifierItem system tray icon (`ksni`) on a background thread.
 /// Gracefully no-ops in headless / non-D-Bus environments.
-pub fn spawn_system_tray(bridge: IpcBridgeHandle) -> TrayHandles {
+pub fn spawn_system_tray(bridge: IpcBridgeHandle, initial_lang: Lang) -> TrayHandles {
+    let (refresh_tx, refresh_rx) = mpsc::channel();
     let handles = TrayHandles {
         enabled: Arc::new(AtomicBool::new(true)),
         show_window_requested: Arc::new(AtomicBool::new(false)),
+        lang_is_zh: Arc::new(AtomicBool::new(initial_lang == Lang::Zh)),
+        refresh_tx,
     };
     let handles_clone = handles.clone();
 
@@ -107,10 +137,11 @@ pub fn spawn_system_tray(bridge: IpcBridgeHandle) -> TrayHandles {
                 handles: handles_clone,
             };
             match tray.spawn() {
-                Ok(_handle) => {
+                Ok(handle) => {
                     info!("StatusNotifierItem system tray initialized");
-                    loop {
-                        std::thread::park();
+                    while refresh_rx.recv().is_ok() {
+                        while refresh_rx.try_recv().is_ok() {}
+                        handle.update(|_| {});
                     }
                 }
                 Err(err) => {

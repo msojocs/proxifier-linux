@@ -1,8 +1,12 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
-use gpui_kit::{div, px, uniform_list, Context, IntoElement, ParentElement, Styled};
+use gpui_kit::{
+    div, px, uniform_list, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
 
+use crate::state::format_log_timestamp;
 use crate::views::ProxifierApp;
 
 pub fn render_compact_log_tail(
@@ -10,26 +14,46 @@ pub fn render_compact_log_tail(
     cx: &Context<ProxifierApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let tail: Vec<_> = app.state.logs.iter().rev().take(20).cloned().collect();
+    let skip = app.state.logs.len().saturating_sub(200);
+    let tail: Vec<_> = app.state.logs.iter().skip(skip).cloned().collect();
 
-    v_flex()
+    div()
+        .relative()
         .size_full()
-        .p_2()
-        .gap_1()
-        .children(tail.into_iter().map(|entry| {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .text_xs()
-                .child(level_tag(&entry.level))
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{}", entry.timestamp_ms)),
-                )
-                .child(div().flex_1().overflow_hidden().child(entry.message))
-        }))
+        .overflow_hidden()
+        .child(
+            v_flex()
+                .id("dock-log-scroll")
+                .size_full()
+                .p_2()
+                .gap_0p5()
+                .overflow_y_scroll()
+                .track_scroll(&app.dock_log_scroll)
+                .children(tail.into_iter().map(|entry| {
+                    let msg_color = level_text_color(&entry.level, &theme);
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .child(format_log_timestamp(entry.timestamp_ms)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(msg_color)
+                                .child(entry.message),
+                        )
+                })),
+        )
+        .vertical_scrollbar(&app.dock_log_scroll)
 }
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
@@ -41,7 +65,6 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
         .logs
         .iter()
         .enumerate()
-        .rev()
         .filter(|(_, l)| {
             level_filter
                 .as_deref()
@@ -110,7 +133,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 .justify_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("No log entries recorded yet.")
+                .child(lang.t("暂无运行日志。", "No log entries recorded yet."))
                 .into_any_element()
         } else {
             let filtered_clone = filtered.clone();
@@ -122,39 +145,45 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     range
                         .map(|row| {
                             let entry = &this.state.logs[filtered_clone[row]];
+                            let msg_color = level_text_color(&entry.level, &theme);
                             h_flex()
                                 .w_full()
-                                .h(px(28.0))
+                                .h(px(22.0))
                                 .px_3()
-                                .gap_2()
+                                .gap_1p5()
                                 .items_center()
-                                .border_b_1()
-                                .border_color(theme.border)
                                 .text_xs()
-                                .child(level_tag(&entry.level))
                                 .child(
                                     div()
-                                        .w(px(120.0))
+                                        .flex_shrink_0()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("{}", entry.timestamp_ms)),
+                                        .child(format_log_timestamp(entry.timestamp_ms)),
                                 )
-                                .child(div().flex_1().overflow_hidden().child(entry.message.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(msg_color)
+                                        .child(entry.message.clone()),
+                                )
                         })
                         .collect()
                 }),
             )
+            .track_scroll(&app.logs_list_scroll)
             .flex_1()
             .w_full()
             .into_any_element()
         })
 }
 
-fn level_tag(level: &str) -> Tag {
+fn level_text_color(level: &str, theme: &gpui_kit::component::Theme) -> Hsla {
     if level.eq_ignore_ascii_case("error") {
-        Tag::danger().xsmall().child("ERROR")
+        theme.danger
     } else if level.eq_ignore_ascii_case("warn") {
-        Tag::warning().xsmall().child("WARN")
+        theme.warning
     } else {
-        Tag::info().xsmall().child("INFO")
+        theme.foreground
     }
 }

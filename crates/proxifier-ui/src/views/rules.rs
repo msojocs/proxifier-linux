@@ -1,4 +1,5 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
@@ -128,7 +129,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     v_flex()
                         .flex_1()
                         .w_full()
-                        .overflow_hidden()
+                        .overflow_y_scrollbar()
                         .children(rules_snapshot.into_iter().enumerate().map(|(idx, rule)| {
                             let mut app_parts = Vec::new();
                             if !rule.applications.is_empty() {
@@ -172,6 +173,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             h_flex()
                                 .w_full()
                                 .h(px(36.0))
+                                .flex_shrink_0()
                                 .px_3()
                                 .gap_2()
                                 .items_center()
@@ -291,6 +293,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             h_flex()
                                 .w_full()
                                 .h(px(38.0))
+                                .flex_shrink_0()
                                 .px_3()
                                 .gap_2()
                                 .items_center()

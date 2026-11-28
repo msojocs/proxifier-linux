@@ -16,7 +16,9 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::state::{now_ms, DaemonContext};
+use crate::state::{
+    format_proxifier_bytes, format_proxifier_lifetime, format_proxy_endpoint, now_ms, DaemonContext,
+};
 
 pub struct BoundUdpListeners {
     pub v4: Option<Arc<UdpSocket>>,
@@ -146,7 +148,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 dst_ip: orig_dst.ip().to_string(),
                 dst_host: dst_host.map(str::to_string),
                 dst_port: orig_dst.port(),
-                rule_name: rule_match.rule_name,
+                rule_name: rule_match.rule_name.clone(),
                 via: "Blocked".into(),
                 status: ConnectionStatus::Blocked,
                 tx_bytes: payload.len() as u64,
@@ -156,6 +158,15 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
             };
             ctx.connections.record_immediate(snap.clone());
             ctx.emit(DaemonEvent::ConnectionOpened(snap));
+            ctx.push_log(
+                "WARN",
+                format!(
+                    "{} - {} (UDP) blocked by rule \"{}\"",
+                    proc_info.display_name(),
+                    target,
+                    rule_match.rule_name
+                ),
+            );
             continue;
         }
 
@@ -172,6 +183,11 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
             RuleAction::Block => unreachable!(),
         };
 
+        let is_direct = udp_proxy.is_none();
+        let record_conn = !is_direct || rt.profile.daemon.track_direct_stats;
+        let started_at_ms = now_ms();
+        let app_display = proc_info.display_name().to_string();
+        let target_display = target.to_string();
         let via = udp_proxy
             .as_ref()
             .map(|p| format!("{} (UDP)", p.id))
@@ -181,25 +197,36 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         let _ = tx.try_send(payload);
         sessions.lock().await.insert(peer, tx);
 
-        let snap = ConnectionSnapshot {
-            conn_id,
-            pid: meta.pid,
-            app_name: proc_info.display_name().to_string(),
-            exe_path: proc_info.exe_path.clone(),
-            protocol: RuleProtocol::Udp,
-            dst_ip: orig_dst.ip().to_string(),
-            dst_host: dst_host.map(str::to_string),
-            dst_port: orig_dst.port(),
-            rule_name: rule_match.rule_name.clone(),
-            via,
-            status: ConnectionStatus::Active,
-            tx_bytes: 0,
-            rx_bytes: 0,
-            started_at_ms: now_ms(),
-            kernel_fast_path: false,
-        };
-        ctx.connections.register_active(snap.clone(), None, None);
-        ctx.emit(DaemonEvent::ConnectionOpened(snap));
+        if record_conn {
+            let snap = ConnectionSnapshot {
+                conn_id,
+                pid: meta.pid,
+                app_name: app_display.clone(),
+                exe_path: proc_info.exe_path.clone(),
+                protocol: RuleProtocol::Udp,
+                dst_ip: orig_dst.ip().to_string(),
+                dst_host: dst_host.map(str::to_string),
+                dst_port: orig_dst.port(),
+                rule_name: rule_match.rule_name.clone(),
+                via,
+                status: ConnectionStatus::Active,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                started_at_ms,
+                kernel_fast_path: false,
+            };
+            ctx.connections.register_active(snap.clone(), None, None);
+            ctx.emit(DaemonEvent::ConnectionOpened(snap));
+
+            let open_msg = match &udp_proxy {
+                Some(p) => format!(
+                    "{app_display} - {target_display} (UDP) open through proxy {}",
+                    format_proxy_endpoint(p)
+                ),
+                None => format!("{app_display} - {target_display} (UDP) open directly"),
+            };
+            ctx.push_log("INFO", open_msg);
+        }
 
         let listener_clone = Arc::clone(&listener);
         let sessions_clone = Arc::clone(&sessions);
@@ -221,15 +248,26 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
             .await;
 
             sessions_clone.lock().await.remove(&peer);
-            ctx_clone
-                .connections
-                .close_by_id(conn_id, tx_bytes, rx_bytes, status);
-            ctx_clone.emit(DaemonEvent::ConnectionClosed {
-                conn_id,
-                tx_bytes,
-                rx_bytes,
-                status,
-            });
+            if record_conn {
+                ctx_clone
+                    .connections
+                    .close_by_id(conn_id, tx_bytes, rx_bytes, status);
+                ctx_clone.emit(DaemonEvent::ConnectionClosed {
+                    conn_id,
+                    tx_bytes,
+                    rx_bytes,
+                    status,
+                });
+                let lifetime = format_proxifier_lifetime(now_ms().saturating_sub(started_at_ms));
+                ctx_clone.push_log(
+                    "INFO",
+                    format!(
+                        "{app_display} - {target_display} (UDP) close, {} sent, {} received, lifetime {lifetime}",
+                        format_proxifier_bytes(tx_bytes),
+                        format_proxifier_bytes(rx_bytes),
+                    ),
+                );
+            }
         });
     }
 }

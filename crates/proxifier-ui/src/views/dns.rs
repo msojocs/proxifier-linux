@@ -145,7 +145,10 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Active Fake-IP Mappings ({entries_len})")),
+                                .child(format!(
+                                    "{} ({entries_len})",
+                                    lang.t("当前 Fake-IP 映射", "Active Fake-IP Mappings")
+                                )),
                         )
                         .child(
                             Button::new("dns-refresh-cache")
@@ -166,7 +169,10 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .justify_center()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("No Fake-IP entries allocated yet.")
+                        .child(lang.t(
+                            "暂未分配 Fake-IP 映射记录。",
+                            "No Fake-IP entries allocated yet.",
+                        ))
                         .into_any_element()
                 } else {
                     uniform_list(

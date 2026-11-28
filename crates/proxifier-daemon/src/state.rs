@@ -30,6 +30,51 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Formats a byte count in classic Proxifier log style, e.g. `1828 bytes (1.78 KB)`.
+pub fn format_proxifier_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{bytes} bytes ({:.2} GB)", b / GB)
+    } else if b >= MB {
+        format!("{bytes} bytes ({:.2} MB)", b / MB)
+    } else if b >= KB {
+        format!("{bytes} bytes ({:.2} KB)", b / KB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Formats connection lifetime in classic Proxifier log style, e.g. `<1 sec` or `00:12`.
+pub fn format_proxifier_lifetime(elapsed_ms: u64) -> String {
+    let secs = elapsed_ms / 1000;
+    if secs == 0 {
+        "<1 sec".to_string()
+    } else if secs < 3600 {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    }
+}
+
+/// Formats a proxy server endpoint in classic Proxifier log style, e.g. `127.0.0.1:7890 HTTPS`.
+pub fn format_proxy_endpoint(proxy: &proxifier_core::config::ProxyServerConfig) -> String {
+    let proto = match proxy.protocol {
+        proxifier_core::config::ProxyProtocol::HttpConnect => "HTTPS",
+        proxifier_core::config::ProxyProtocol::Socks5 => "SOCKS5",
+        proxifier_core::config::ProxyProtocol::Socks4a => "SOCKS4A",
+        proxifier_core::config::ProxyProtocol::Socks4 => "SOCKS4",
+    };
+    format!("{}:{} {proto}", proxy.address, proxy.port)
+}
+
 /// Immutable compiled runtime bundle swapped atomically via `ArcSwap` on hot-reload.
 pub struct ActiveRuntime {
     pub config_path: PathBuf,
@@ -163,11 +208,13 @@ impl ConnectionRegistry {
         tx_bytes: u64,
         rx_bytes: u64,
         status: ConnectionStatus,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         let id = inner.cookie_to_id.remove(&cookie)?;
         inner.kill_handles.remove(&id);
+        let mut started_at_ms = now_ms();
         if let Some(mut conn) = inner.active.remove(&id) {
+            started_at_ms = conn.started_at_ms;
             conn.tx_bytes = tx_bytes;
             conn.rx_bytes = rx_bytes;
             conn.status = status;
@@ -176,7 +223,7 @@ impl ConnectionRegistry {
             }
             inner.history.push_back(conn);
         }
-        Some(id)
+        Some((id, started_at_ms))
     }
 
     pub fn kill(&self, id: u64) -> bool {
@@ -201,6 +248,25 @@ impl ConnectionRegistry {
     pub fn counts(&self) -> (usize, u64) {
         let inner = self.inner.lock().expect("registry lock poisoned");
         (inner.active.len(), self.total_count.load(Ordering::Relaxed))
+    }
+
+    pub fn prune_direct_connections(&self) {
+        let mut inner = self.inner.lock().expect("registry lock poisoned");
+        let is_direct = |c: &ConnectionSnapshot| c.via == "Direct" || c.via.starts_with("Direct (");
+        let removed_ids: Vec<u64> = inner
+            .active
+            .iter()
+            .filter(|(_, c)| is_direct(c))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &removed_ids {
+            inner.active.remove(id);
+            inner.kill_handles.remove(id);
+        }
+        inner
+            .cookie_to_id
+            .retain(|_, id| !removed_ids.contains(id));
+        inner.history.retain(|c| !is_direct(c));
     }
 }
 
@@ -364,9 +430,14 @@ impl DaemonContext {
         let offload = new_runtime.rules.build_kernel_offload_plan();
         let profile_name = new_runtime.profile.name.clone();
 
+        let track_direct = new_runtime.profile.daemon.track_direct_stats;
         if let Some(ebpf) = &self.ebpf {
             let enabled = self.enabled.load(Ordering::SeqCst);
             ebpf.sync_profile_maps(&new_runtime.profile, &offload, enabled)?;
+        }
+
+        if !track_direct {
+            self.connections.prune_direct_connections();
         }
 
         self.active.store(Arc::new(new_runtime));
@@ -408,9 +479,14 @@ impl DaemonContext {
         let offload = new_runtime.rules.build_kernel_offload_plan();
         let profile_name = new_runtime.profile.name.clone();
 
+        let track_direct = new_runtime.profile.daemon.track_direct_stats;
         if let Some(ebpf) = &self.ebpf {
             let enabled = self.enabled.load(Ordering::SeqCst);
             ebpf.sync_profile_maps(&new_runtime.profile, &offload, enabled)?;
+        }
+
+        if !track_direct {
+            self.connections.prune_direct_connections();
         }
 
         self.active.store(Arc::new(new_runtime));

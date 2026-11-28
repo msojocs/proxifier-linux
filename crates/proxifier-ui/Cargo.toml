@@ -13,6 +13,7 @@ anyhow.workspace = true
 clap.workspace = true
 gpui-kit.workspace = true
 ksni.workspace = true
+libc.workspace = true
 proxifier-core.workspace = true
 proxifier-ipc.workspace = true
 serde.workspace = true

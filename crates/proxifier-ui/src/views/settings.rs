@@ -1,5 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
 use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled};
@@ -29,10 +30,12 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
         .size_full()
         .p_4()
         .gap_4()
+        .overflow_y_scrollbar()
         .child(
             // Section 1: Appearance & Language
             v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .p_4()
                 .gap_3()
                 .rounded_md()
@@ -83,6 +86,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         .label("简体中文")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.lang = Lang::Zh;
+                                            if let Some(ref tray) = this.tray {
+                                                tray.set_lang(this.lang);
+                                            }
                                             cx.notify();
                                         })),
                                 )
@@ -98,6 +104,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         .label("English")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.lang = Lang::En;
+                                            if let Some(ref tray) = this.tray {
+                                                tray.set_lang(this.lang);
+                                            }
                                             cx.notify();
                                         })),
                                 ),
@@ -169,6 +178,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
             // Section 2: Proxifier-style Traffic Interception & Safety Switches
             v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .p_4()
                 .gap_3()
                 .rounded_md()
@@ -195,6 +205,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         let next = *checked;
                         if let Some(ref mut st) = this.state.status {
                             st.enabled = next;
+                        }
+                        if let Some(ref tray) = this.tray {
+                            tray.set_enabled(next);
                         }
                         this.bridge.send(UiCommand::SetEnabled(next));
                         cx.notify();
@@ -233,6 +246,9 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     cx.listener(|this, checked: &bool, _, cx| {
                         let next = *checked;
                         this.save_profile_mutation(|p| p.daemon.track_direct_stats = next);
+                        if !next {
+                            this.state.prune_direct_connections();
+                        }
                         cx.notify();
                     }),
                     &theme,
@@ -287,6 +303,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
             // Section 3: Advanced Network & Profile Management
             v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .p_4()
                 .gap_3()
                 .rounded_md()
@@ -302,6 +319,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     h_flex()
                         .gap_3()
                         .items_center()
+                        .flex_wrap()
                         .child(
                             div()
                                 .w(px(150.0))

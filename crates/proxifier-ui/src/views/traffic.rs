@@ -1,4 +1,5 @@
 use gpui_kit::component::chart::AreaChart;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled};
 
@@ -40,6 +41,7 @@ pub fn render_compact_traffic_chart(
     cx: &Context<ProxifierApp>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
+    let lang = app.lang;
     let points = build_chart_points(app);
     let (tx_bps, rx_bps) = app.state.latest_rates();
 
@@ -53,11 +55,18 @@ pub fn render_compact_traffic_chart(
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(format!(
-                    "Real-Time Throughput (KB/s) — DOWN: {}  |  UP: {}",
+                    "{} — {}: {}  |  {}: {}",
+                    lang.t("实时吞吐 (KB/s)", "Real-Time Throughput (KB/s)"),
+                    lang.t("下行", "DOWN"),
                     format_rate(rx_bps),
+                    lang.t("上行", "UP"),
                     format_rate(tx_bps)
                 ))
-                .child(format!("Samples: {}", app.state.traffic_samples.len())),
+                .child(format!(
+                    "{}: {}",
+                    lang.t("采样点", "Samples"),
+                    app.state.traffic_samples.len()
+                )),
         )
         .child(
             div().flex_1().w_full().child(
@@ -80,6 +89,7 @@ pub fn render_compact_traffic_chart(
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
+    let lang = app.lang;
     let app_stats = app.state.app_statistics();
     let via_stats = app.state.via_statistics();
 
@@ -91,6 +101,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
             div()
                 .w_full()
                 .h(px(230.0))
+                .flex_shrink_0()
                 .rounded_md()
                 .border_1()
                 .border_color(theme.border)
@@ -119,16 +130,18 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .border_color(theme.border)
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Traffic by Application"),
+                                .child(lang.t("按应用统计流量", "Traffic by Application")),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .p_2()
                                 .gap_1()
-                                .children(app_stats.into_iter().take(15).map(|row| {
+                                .overflow_y_scrollbar()
+                                .children(app_stats.into_iter().map(|row| {
                                     h_flex()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .justify_between()
                                         .px_2()
                                         .py_1()
@@ -139,16 +152,22 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             div()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(format!(
-                                                    "{} ({} conns, {} active)",
-                                                    row.app_name, row.total_conns, row.active_conns
+                                                    "{} ({} {}, {} {})",
+                                                    row.app_name,
+                                                    row.total_conns,
+                                                    lang.t("连接", "conns"),
+                                                    row.active_conns,
+                                                    lang.t("活跃", "active")
                                                 )),
                                         )
                                         .child(
                                             div()
                                                 .text_color(theme.muted_foreground)
                                                 .child(format!(
-                                                    "UP {} / DOWN {}",
+                                                    "{} {} / {} {}",
+                                                    lang.t("上行", "UP"),
                                                     format_bytes(row.tx_bytes),
+                                                    lang.t("下行", "DOWN"),
                                                     format_bytes(row.rx_bytes)
                                                 )),
                                         )
@@ -173,16 +192,18 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .border_color(theme.border)
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Traffic by Proxy / Route"),
+                                .child(lang.t("按代理 / 路由统计流量", "Traffic by Proxy / Route")),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .p_2()
                                 .gap_1()
-                                .children(via_stats.into_iter().take(15).map(|row| {
+                                .overflow_y_scrollbar()
+                                .children(via_stats.into_iter().map(|row| {
                                     h_flex()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .justify_between()
                                         .px_2()
                                         .py_1()
@@ -193,16 +214,20 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             div()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(format!(
-                                                    "{} ({} conns)",
-                                                    row.via, row.total_conns
+                                                    "{} ({} {})",
+                                                    row.via,
+                                                    row.total_conns,
+                                                    lang.t("连接", "conns")
                                                 )),
                                         )
                                         .child(
                                             div()
                                                 .text_color(theme.muted_foreground)
                                                 .child(format!(
-                                                    "UP {} / DOWN {}",
+                                                    "{} {} / {} {}",
+                                                    lang.t("上行", "UP"),
                                                     format_bytes(row.tx_bytes),
+                                                    lang.t("下行", "DOWN"),
                                                     format_bytes(row.rx_bytes)
                                                 )),
                                         )

@@ -24,7 +24,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::state::{now_ms, DaemonContext};
+use crate::state::{format_proxifier_bytes, format_proxifier_lifetime, now_ms, DaemonContext};
 
 /// Holds the loaded eBPF object and active cgroup links in process memory.
 ///
@@ -446,6 +446,11 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         .map(|(d, _)| d)
                 });
 
+                let target_display = match &dst_host {
+                    Some(h) => format!("{h}:{}", ev.dst_port),
+                    None => format!("{dst_ip_str}:{}", ev.dst_port),
+                };
+
                 match ev.kind {
                     EVENT_BLOCKED => {
                         let conn_id = ctx.connections.alloc_id();
@@ -468,6 +473,14 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         };
                         ctx.connections.record_immediate(snap.clone());
                         ctx.emit(DaemonEvent::ConnectionOpened(snap));
+                        ctx.push_log(
+                            "WARN",
+                            format!(
+                                "{} - {} blocked (kernel fast-path)",
+                                proc_info.display_name(),
+                                target_display
+                            ),
+                        );
                         info!(
                             app = proc_info.display_name(),
                             pid = ev.pid,
@@ -477,6 +490,9 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         );
                     }
                     EVENT_DIRECT_OPEN => {
+                        if !ctx.active.load().profile.daemon.track_direct_stats {
+                            continue;
+                        }
                         let conn_id = ctx.connections.alloc_id();
                         let snap = ConnectionSnapshot {
                             conn_id,
@@ -498,8 +514,15 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         ctx.connections
                             .register_active(snap.clone(), None, Some(ev.sock_cookie));
                         ctx.emit(DaemonEvent::ConnectionOpened(snap));
+                        ctx.push_log(
+                            "INFO",
+                            format!("{} - {} open directly", proc_info.display_name(), target_display),
+                        );
                     }
                     EVENT_DIRECT_STATS => {
+                        if !ctx.active.load().profile.daemon.track_direct_stats {
+                            continue;
+                        }
                         if let Some(conn_id) =
                             ctx.connections
                                 .update_by_cookie(ev.sock_cookie, ev.tx_bytes, ev.rx_bytes)
@@ -512,7 +535,7 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         }
                     }
                     EVENT_DIRECT_CLOSE => {
-                        if let Some(conn_id) = ctx.connections.close_by_cookie(
+                        if let Some((conn_id, started_at_ms)) = ctx.connections.close_by_cookie(
                             ev.sock_cookie,
                             ev.tx_bytes,
                             ev.rx_bytes,
@@ -524,6 +547,19 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                                 rx_bytes: ev.rx_bytes,
                                 status: ConnectionStatus::Closed,
                             });
+                            let lifetime =
+                                format_proxifier_lifetime(now_ms().saturating_sub(started_at_ms));
+                            ctx.push_log(
+                                "INFO",
+                                format!(
+                                    "{} - {} close, {} sent, {} received, lifetime {}",
+                                    proc_info.display_name(),
+                                    target_display,
+                                    format_proxifier_bytes(ev.tx_bytes),
+                                    format_proxifier_bytes(ev.rx_bytes),
+                                    lifetime
+                                ),
+                            );
                         }
                         debug!(
                             app = proc_info.display_name(),
