@@ -74,6 +74,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             let active = app.log_level_filter.as_deref() == lvl;
                             let lvl_owned = lvl.map(str::to_string);
                             Button::new(format!("log-filter-{label}"))
+                                .cursor_pointer()
                                 .xsmall()
                                 .with_variant(if active {
                                     ButtonVariant::Primary
@@ -90,6 +91,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 )
                 .child(
                     Button::new("logs-clear")
+                        .cursor_pointer()
                         .xsmall()
                         .outline()
                         .label("Clear")

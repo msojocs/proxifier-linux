@@ -84,6 +84,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .child(div().w(px(160.0)).child(Input::new(&app.sim_cgroup).small()))
                         .child(
                             Button::new("sim-proto-toggle")
+                                .cursor_pointer()
                                 .small()
                                 .outline()
                                 .label(format!("{:?}", app.sim_proto).to_uppercase())
@@ -97,6 +98,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         )
                         .child(
                             Button::new("sim-run")
+                                .cursor_pointer()
                                 .small()
                                 .primary()
                                 .label("Simulate")
@@ -171,6 +173,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .items_center()
                                 .child(
                                     Button::new("toggle-app-picker")
+                                        .cursor_pointer()
                                         .xsmall()
                                         .outline()
                                         .label(if app.show_app_picker {
@@ -189,6 +192,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .child(div().w(px(230.0)).child(Input::new(&app.ppx_import_path).small()))
                                 .child(
                                     Button::new("import-ppx-btn")
+                                        .cursor_pointer()
                                         .xsmall()
                                         .secondary()
                                         .label("Import .ppx")
@@ -234,6 +238,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             .children(apps.into_iter().enumerate().map(|(i, pname)| {
                                 let name_for_click = pname.clone();
                                 Button::new(SharedString::from(format!("pick-app-{i}")))
+                                    .cursor_pointer()
                                     .xsmall()
                                     .ghost()
                                     .label(pname)
@@ -260,6 +265,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .child(div().w(px(110.0)).child(Input::new(&app.new_rule_ports).small()))
                         .child(
                             Button::new("new-rule-action-cycle")
+                                .cursor_pointer()
                                 .small()
                                 .secondary()
                                 .label(selected_action_label)
@@ -271,6 +277,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         )
                         .child(
                             Button::new("new-rule-add")
+                                .cursor_pointer()
                                 .small()
                                 .primary()
                                 .label("Add & Save")
@@ -420,6 +427,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .child(
                                     div().w(px(56.0)).child(
                                         Switch::new(SharedString::from(format!("rule-en-{idx}")))
+                                            .cursor_pointer()
                                             .checked(rule.enabled)
                                             .on_click(cx.listener(
                                                 move |this, checked: &bool, _, cx| {
@@ -454,6 +462,8 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                 .xsmall()
                                                 .outline()
                                                 .disabled(idx == 0)
+                                                .when(idx == 0, |b| b.cursor_not_allowed())
+                                                .when(idx > 0, |b| b.cursor_pointer())
                                                 .label("Up")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.save_profile_mutation(|p| {
@@ -469,6 +479,8 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                 .xsmall()
                                                 .outline()
                                                 .disabled(idx + 1 >= rule_count)
+                                                .when(idx + 1 >= rule_count, |b| b.cursor_not_allowed())
+                                                .when(idx + 1 < rule_count, |b| b.cursor_pointer())
                                                 .label("Dn")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.save_profile_mutation(|p| {
@@ -481,6 +493,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         )
                                         .child(
                                             Button::new(SharedString::from(format!("rule-del-{idx}")))
+                                                .cursor_pointer()
                                                 .xsmall()
                                                 .danger()
                                                 .label("Del")
@@ -524,6 +537,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .child(
                                     div().w(px(130.0)).child(
                                         Button::new("default-action-cycle")
+                                            .cursor_pointer()
                                             .xsmall()
                                             .outline()
                                             .label("Cycle Action")

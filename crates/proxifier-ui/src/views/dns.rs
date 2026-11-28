@@ -48,6 +48,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 )
                                 .child(
                                     Switch::new("dns-enabled-switch")
+                                        .cursor_pointer()
                                         .checked(dns_cfg.enabled)
                                         .label(if dns_cfg.enabled {
                                             "DNS Interception ON"
@@ -72,6 +73,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .map(|(mode, label)| {
                                     let active = dns_cfg.mode == mode;
                                     Button::new(format!("dns-mode-{mode:?}"))
+                                        .cursor_pointer()
                                         .small()
                                         .with_variant(if active {
                                             ButtonVariant::Primary
@@ -143,6 +145,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         )
                         .child(
                             Button::new("dns-refresh-cache")
+                                .cursor_pointer()
                                 .xsmall()
                                 .outline()
                                 .label("Refresh")

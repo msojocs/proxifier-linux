@@ -41,6 +41,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .child(div().w(px(320.0)).child(Input::new(&app.conn_search).small()))
                         .child(
                             Switch::new("conn-active-only")
+                                .cursor_pointer()
                                 .checked(app.conn_active_only)
                                 .label("Active Only")
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -61,6 +62,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         )
                         .child(
                             Button::new("conn-clear-closed")
+                                .cursor_pointer()
                                 .xsmall()
                                 .outline()
                                 .label("Clear Closed")
@@ -189,6 +191,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                 Button::new(SharedString::from(format!(
                                                     "kill-{conn_id}"
                                                 )))
+                                                .cursor_pointer()
                                                 .xsmall()
                                                 .danger()
                                                 .label("Kill")
@@ -202,6 +205,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             Button::new(SharedString::from(format!(
                                                 "blk-{conn_id}"
                                             )))
+                                            .cursor_pointer()
                                             .xsmall()
                                             .outline()
                                             .label("Block")
@@ -217,6 +221,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             Button::new(SharedString::from(format!(
                                                 "dir-{conn_id}"
                                             )))
+                                            .cursor_pointer()
                                             .xsmall()
                                             .outline()
                                             .label("Direct")

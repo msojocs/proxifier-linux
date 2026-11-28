@@ -14,7 +14,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -355,125 +355,129 @@ impl ProxifierApp {
             .unwrap_or_else(|| "Disconnected".into());
         let (tx_bps, rx_bps) = self.state.latest_rates();
 
-        h_flex()
-            .w_full()
-            .h(px(48.0))
-            .px_4()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .bg(theme.title_bar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .child("Proxifier Linux"),
-                    )
-                    .child(if connected {
-                        Tag::success().small().child("Daemon Connected")
-                    } else {
-                        Tag::danger().small().child("Disconnected")
-                    })
-                    .child(Tag::secondary().small().child(format!("Profile: {profile_name}")))
-                    .child(
-                        Switch::new("global-enable-switch")
-                            .checked(enabled)
-                            .label(if enabled { "Active" } else { "Paused" })
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                let next = *checked;
-                                if let Some(ref mut st) = this.state.status {
-                                    st.enabled = next;
-                                }
-                                if let Some(ref flag) = this.tray_enabled {
-                                    flag.store(next, Ordering::Relaxed);
-                                }
-                                this.bridge.send(UiCommand::SetEnabled(next));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("leak-prevention-switch")
-                            .checked(leak_prevention)
-                            .label(if leak_prevention {
-                                "Kill-Switch ON"
-                            } else {
-                                "Fail-Open"
-                            })
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                let next = *checked;
-                                if let Some(ref mut st) = this.state.status {
-                                    st.leak_prevention = next;
-                                }
-                                this.bridge.send(UiCommand::SetLeakPrevention(next));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "UP {}  |  DOWN {}",
-                                format_rate(tx_bps),
-                                format_rate(rx_bps)
-                            )),
-                    )
-                    .child(
-                        Button::new("hdr-check-proxies")
-                            .small()
-                            .secondary()
-                            .label(if self.state.checker_running {
-                                "Checking..."
-                            } else {
-                                "Proxy Checker"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab = NavTab::Proxies;
-                                this.state.checker_running = true;
-                                this.bridge.send(UiCommand::CheckProxies {
-                                    proxy_id: None,
-                                    options: ProxyCheckOptions::default(),
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("hdr-reload")
-                            .small()
-                            .outline()
-                            .label("Reload")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.bridge.send(UiCommand::ReloadProfile);
-                            })),
-                    )
-                    .child(
-                        Button::new("hdr-theme")
-                            .small()
-                            .outline()
-                            .label(if self.dark_mode { "Light" } else { "Dark" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dark_mode = !this.dark_mode;
-                                let mode = if this.dark_mode {
-                                    ThemeMode::Dark
+        TitleBar::new().h(px(46.0)).child(
+            h_flex()
+                .flex_1()
+                .h_full()
+                .pr_3()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child("Proxifier Linux"),
+                        )
+                        .child(if connected {
+                            Tag::success().small().child("Daemon Connected")
+                        } else {
+                            Tag::danger().small().child("Disconnected")
+                        })
+                        .child(Tag::secondary().small().child(format!("Profile: {profile_name}")))
+                        .child(
+                            Switch::new("global-enable-switch")
+                                .cursor_pointer()
+                                .checked(enabled)
+                                .label(if enabled { "Active" } else { "Paused" })
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    let next = *checked;
+                                    if let Some(ref mut st) = this.state.status {
+                                        st.enabled = next;
+                                    }
+                                    if let Some(ref flag) = this.tray_enabled {
+                                        flag.store(next, Ordering::Relaxed);
+                                    }
+                                    this.bridge.send(UiCommand::SetEnabled(next));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("leak-prevention-switch")
+                                .cursor_pointer()
+                                .checked(leak_prevention)
+                                .label(if leak_prevention {
+                                    "Kill-Switch ON"
                                 } else {
-                                    ThemeMode::Light
-                                };
-                                Theme::change(mode, Some(window), cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
+                                    "Fail-Open"
+                                })
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    let next = *checked;
+                                    if let Some(ref mut st) = this.state.status {
+                                        st.leak_prevention = next;
+                                    }
+                                    this.bridge.send(UiCommand::SetLeakPrevention(next));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "UP {}  |  DOWN {}",
+                                    format_rate(tx_bps),
+                                    format_rate(rx_bps)
+                                )),
+                        )
+                        .child(
+                            Button::new("hdr-check-proxies")
+                                .cursor_pointer()
+                                .small()
+                                .secondary()
+                                .label(if self.state.checker_running {
+                                    "Checking..."
+                                } else {
+                                    "Proxy Checker"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = NavTab::Proxies;
+                                    this.state.checker_running = true;
+                                    this.bridge.send(UiCommand::CheckProxies {
+                                        proxy_id: None,
+                                        options: ProxyCheckOptions::default(),
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("hdr-reload")
+                                .cursor_pointer()
+                                .small()
+                                .outline()
+                                .label("Reload")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.bridge.send(UiCommand::ReloadProfile);
+                                })),
+                        )
+                        .child(
+                            Button::new("hdr-theme")
+                                .cursor_pointer()
+                                .small()
+                                .outline()
+                                .label(if self.dark_mode { "Light" } else { "Dark" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dark_mode = !this.dark_mode;
+                                    let mode = if this.dark_mode {
+                                        ThemeMode::Dark
+                                    } else {
+                                        ThemeMode::Light
+                                    };
+                                    Theme::change(mode, Some(window), cx);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -613,6 +617,7 @@ impl ProxifierApp {
                     )
                     .child(
                         Button::new("sidebar-refresh")
+                            .cursor_pointer()
                             .xsmall()
                             .outline()
                             .label("Reconnect / Sync")
@@ -662,6 +667,7 @@ impl ProxifierApp {
                                     .gap_2()
                                     .child(
                                         Button::new("assist-start-ebpf")
+                                            .cursor_pointer()
                                             .small()
                                             .primary()
                                             .label("启动完整 eBPF 服务 (Polkit 提权)")
@@ -681,6 +687,7 @@ impl ProxifierApp {
                                     )
                                     .child(
                                         Button::new("assist-start-dryrun")
+                                            .cursor_pointer()
                                             .small()
                                             .secondary()
                                             .label("一键本地预览 (免 Root / Dry-Run)")
@@ -714,6 +721,7 @@ impl ProxifierApp {
                             .child(div().w(px(300.0)).child(Input::new(&self.socket_input).small()))
                             .child(
                                 Button::new("assist-connect-custom")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .outline()
                                     .label("连接 / 重试")
@@ -731,6 +739,7 @@ impl ProxifierApp {
                             )
                             .child(
                                 Button::new("assist-preset-sys")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .ghost()
                                     .label("/run/proxifier/daemon.sock")
@@ -746,6 +755,7 @@ impl ProxifierApp {
                             )
                             .child(
                                 Button::new("assist-preset-tmp")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .ghost()
                                     .label("/tmp/proxifier.sock")
@@ -830,6 +840,7 @@ impl ProxifierApp {
                             .gap_2()
                             .child(
                                 Button::new("dock-tab-graph")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .with_variant(if dock_tab == BottomDockTab::TrafficGraph {
                                         gpui_kit::component::button::ButtonVariant::Primary
@@ -845,6 +856,7 @@ impl ProxifierApp {
                             )
                             .child(
                                 Button::new("dock-tab-logs")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .with_variant(if dock_tab == BottomDockTab::LiveLogs {
                                         gpui_kit::component::button::ButtonVariant::Primary
@@ -861,6 +873,7 @@ impl ProxifierApp {
                     )
                     .child(
                         Button::new("dock-collapse")
+                            .cursor_pointer()
                             .xsmall()
                             .ghost()
                             .label(if self.bottom_dock_open {
@@ -930,6 +943,7 @@ impl Render for ProxifierApp {
                         )
                         .child(
                             Button::new("dock-reopen")
+                                .cursor_pointer()
                                 .xsmall()
                                 .ghost()
                                 .label("Expand Graph / Logs")

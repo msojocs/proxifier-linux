@@ -6,7 +6,7 @@ mod views;
 use std::path::PathBuf;
 
 use clap::Parser;
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
 use tracing_subscriber::EnvFilter;
 
@@ -65,7 +65,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         let bridge = bridge.clone();

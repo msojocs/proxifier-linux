@@ -57,6 +57,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 .child(div().w(px(130.0)).child(Input::new(&app.new_proxy_cred_ref).small()))
                 .child(
                     Button::new("new-proxy-proto")
+                        .cursor_pointer()
                         .small()
                         .secondary()
                         .label(format!("{:?}", app.new_proxy_proto))
@@ -67,6 +68,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 )
                 .child(
                     Button::new("new-proxy-add")
+                        .cursor_pointer()
                         .small()
                         .primary()
                         .label("Add Proxy")
@@ -113,6 +115,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 )
                 .child(
                     Button::new("check-all-proxies")
+                        .cursor_pointer()
                         .small()
                         .outline()
                         .label(if app.state.checker_running {
@@ -224,6 +227,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                     Button::new(SharedString::from(format!(
                                                         "test-{pid}"
                                                     )))
+                                                    .cursor_pointer()
                                                     .xsmall()
                                                     .secondary()
                                                     .label("Check")
@@ -240,6 +244,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                     Button::new(SharedString::from(format!(
                                                         "del-proxy-{pid}"
                                                     )))
+                                                    .cursor_pointer()
                                                     .xsmall()
                                                     .danger()
                                                     .label("Del")
@@ -332,6 +337,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                     Button::new(SharedString::from(format!(
                                                         "chain-{c_idx}-m-{m_idx}"
                                                     )))
+                                                    .cursor_pointer()
                                                     .xsmall()
                                                     .with_variant(if m.enabled {
                                                         gpui_kit::component::button::ButtonVariant::Secondary
@@ -383,6 +389,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                             )
                             .child(
                                 Button::new("clear-check-results")
+                                    .cursor_pointer()
                                     .xsmall()
                                     .ghost()
                                     .label("Dismiss")
