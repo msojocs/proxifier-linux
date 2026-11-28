@@ -5,6 +5,7 @@ GenericName=Transparent Proxy Client
 Comment=Native Linux transparent proxy client and traffic controller
 Exec=/usr/bin/proxifier-ui --socket /run/proxifier/daemon.sock
 Icon=proxifier-linux
+StartupWMClass=proxifier-ui
 Terminal=false
 Categories=Network;System;Monitor;
 Keywords=proxy;socks5;ebpf;network;firewall;

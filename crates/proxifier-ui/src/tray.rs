@@ -7,6 +7,7 @@ use ksni::{MenuItem, Tray};
 use tracing::{debug, info};
 
 use crate::i18n::Lang;
+use crate::icon::application_icon;
 use crate::ipc_bridge::{IpcBridgeHandle, UiCommand};
 
 /// Shared atomic handles connecting the `ksni` system tray thread with the GPUI main window.
@@ -53,11 +54,22 @@ impl Tray for ProxifierTray {
     }
 
     fn icon_name(&self) -> String {
-        if self.handles.enabled.load(Ordering::Relaxed) {
-            "network-vpn".into()
-        } else {
-            "network-offline".into()
+        "proxifier-linux".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let Some(icon) = application_icon() else {
+            return Vec::new();
+        };
+        let mut data = icon.as_raw().clone();
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.rotate_right(1);
         }
+        vec![ksni::Icon {
+            width: icon.width() as i32,
+            height: icon.height() as i32,
+            data,
+        }]
     }
 
     /// Left-clicking the tray icon requests the GPUI window to restore and activate.

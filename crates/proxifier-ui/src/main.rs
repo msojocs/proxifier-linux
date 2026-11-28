@@ -1,4 +1,5 @@
 mod i18n;
+mod icon;
 mod ipc_bridge;
 mod state;
 mod tray;
@@ -12,6 +13,7 @@ use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
 use tracing_subscriber::EnvFilter;
 
 use crate::i18n::Lang;
+use crate::icon::application_icon;
 use crate::ipc_bridge::spawn_ipc_bridge;
 use crate::tray::spawn_system_tray;
 use crate::views::ProxifierApp;
@@ -70,6 +72,10 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Match the installed desktop-file ID so Wayland compositors can
+                // associate this window with the launcher entry.
+                app_id: Some("proxifier-ui".into()),
+                icon: application_icon(),
                 ..TitleBar::window_options()
             };
 
