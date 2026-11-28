@@ -37,12 +37,15 @@ pub enum ChainError {
 pub struct ProxyHealthSnapshot {
     pub proxy_id: String,
     pub healthy: bool,
+    #[serde(default)]
+    pub checked: bool,
     pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ProxyHealth {
     healthy: bool,
+    checked: bool,
     failed_at: Option<Instant>,
     last_error: Option<String>,
 }
@@ -51,6 +54,7 @@ impl Default for ProxyHealth {
     fn default() -> Self {
         Self {
             healthy: true,
+            checked: false,
             failed_at: None,
             last_error: None,
         }
@@ -120,6 +124,7 @@ impl ChainManager {
             warn!(proxy = proxy_id, error = %msg, "marking proxy as [failed]");
         }
         entry.healthy = false;
+        entry.checked = true;
         entry.failed_at = Some(Instant::now());
         entry.last_error = Some(msg);
     }
@@ -131,6 +136,7 @@ impl ChainManager {
             info!(proxy = proxy_id, "proxy recovered and restored to healthy pool");
         }
         entry.healthy = true;
+        entry.checked = true;
         entry.failed_at = None;
         entry.last_error = None;
     }
@@ -141,6 +147,7 @@ impl ChainManager {
             .map(|(id, h)| ProxyHealthSnapshot {
                 proxy_id: id.clone(),
                 healthy: h.healthy,
+                checked: h.checked,
                 last_error: h.last_error.clone(),
             })
             .collect()

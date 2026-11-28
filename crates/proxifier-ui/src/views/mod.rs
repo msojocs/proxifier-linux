@@ -349,7 +349,7 @@ impl ProxifierApp {
                 }
                 self.state.status = Some(status);
                 self.state.profile = Some(*profile);
-                self.state.health = health;
+                self.state.merge_health_snapshot(health);
                 self.state.load_connections_snapshot(connections);
                 self.state.traffic_samples.clear();
                 for s in traffic_history.into_iter().take(MAX_UI_TRAFFIC_SAMPLES) {
@@ -381,6 +381,7 @@ impl ProxifierApp {
             }
             BridgeUpdate::CheckResults(results) => {
                 self.state.checker_running = false;
+                self.state.apply_check_results(&results);
                 self.state.checker_results = results;
                 let msg = self
                     .lang

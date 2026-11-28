@@ -639,8 +639,47 @@ impl UiState {
     pub fn is_proxy_healthy(&self, proxy_id: &str) -> Option<bool> {
         self.health
             .iter()
-            .find(|h| h.proxy_id == proxy_id)
+            .find(|h| h.proxy_id == proxy_id && h.checked)
             .map(|h| h.healthy)
+    }
+
+    pub fn merge_health_snapshot(&mut self, incoming: Vec<ProxyHealthSnapshot>) {
+        let prev: HashMap<String, ProxyHealthSnapshot> = self
+            .health
+            .drain(..)
+            .map(|h| (h.proxy_id.clone(), h))
+            .collect();
+
+        for mut entry in incoming {
+            if !entry.healthy || entry.last_error.is_some() {
+                entry.checked = true;
+            } else if !entry.checked
+                && let Some(old) = prev.get(&entry.proxy_id)
+                && old.checked
+            {
+                entry.checked = true;
+                entry.healthy = old.healthy;
+                entry.last_error = old.last_error.clone();
+            }
+            self.health.push(entry);
+        }
+    }
+
+    pub fn apply_check_results(&mut self, results: &[ProxyCheckResult]) {
+        for r in results {
+            if let Some(entry) = self.health.iter_mut().find(|h| h.proxy_id == r.proxy_id) {
+                entry.healthy = r.success;
+                entry.checked = true;
+                entry.last_error = r.error.clone();
+            } else {
+                self.health.push(ProxyHealthSnapshot {
+                    proxy_id: r.proxy_id.clone(),
+                    healthy: r.success,
+                    checked: true,
+                    last_error: r.error.clone(),
+                });
+            }
+        }
     }
 }
 

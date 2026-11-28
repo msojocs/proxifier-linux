@@ -1,7 +1,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, Sizable};
 use gpui_kit::{
     div, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
 };
@@ -118,15 +118,15 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     let pid_test = pid.clone();
                                     let pid_del = pid.clone();
                                     let health_tag = match app.state.is_proxy_healthy(&pid) {
-                                        Some(true) => {
-                                            Tag::success().xsmall().child(lang.t("健康", "Healthy"))
-                                        }
-                                        Some(false) => {
-                                            Tag::danger().xsmall().child(lang.t("故障", "FAILED"))
-                                        }
+                                        Some(true) => Tag::color(ColorName::Green)
+                                            .xsmall()
+                                            .child(lang.t("健康", "Healthy")),
+                                        Some(false) => Tag::color(ColorName::Red)
+                                            .xsmall()
+                                            .child(lang.t("故障", "Failed")),
                                         None => Tag::secondary()
                                             .xsmall()
-                                            .child(lang.t("未检", "Unknown")),
+                                            .child(lang.t("待检测", "Pending")),
                                     };
 
                                     h_flex()
