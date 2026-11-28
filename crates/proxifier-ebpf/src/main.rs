@@ -107,6 +107,18 @@ fn is_v4_mapped_v6(ip6: [u32; 4]) -> bool {
 }
 
 #[inline(always)]
+unsafe fn read_ip6_volatile(ptr: *const u32) -> [u32; 4] {
+    unsafe {
+        [
+            core::ptr::read_volatile(ptr),
+            core::ptr::read_volatile(ptr.add(1)),
+            core::ptr::read_volatile(ptr.add(2)),
+            core::ptr::read_volatile(ptr.add(3)),
+        ]
+    }
+}
+
+#[inline(always)]
 fn ip6_words_to_bytes(ip6: [u32; 4]) -> [u8; 16] {
     let mut out = [0u8; 16];
     let w0 = ip6[0].to_ne_bytes();
@@ -738,7 +750,8 @@ fn try_sock_ops(ctx: SockOpsContext) -> Result<(), i64> {
             if family == AF_INET {
                 local_ip[0..4].copy_from_slice(&ctx.local_ip4().to_ne_bytes());
             } else if family == AF_INET6 {
-                local_ip = ip6_words_to_bytes(ctx.local_ip6());
+                let ip6 = unsafe { read_ip6_volatile((*ctx.ops).local_ip6.as_ptr()) };
+                local_ip = ip6_words_to_bytes(ip6);
             }
             let key = TupleKey {
                 local_ip,
@@ -814,7 +827,7 @@ fn try_getsockopt(ctx: SockoptContext) -> Result<i32, i64> {
         let ip4 = unsafe { (*sk).dst_ip4 };
         client_ip[0..4].copy_from_slice(&ip4.to_ne_bytes());
     } else if family == AF_INET6 {
-        let ip6 = unsafe { (*sk).dst_ip6 };
+        let ip6 = unsafe { read_ip6_volatile((*sk).dst_ip6.as_ptr()) };
         client_ip = ip6_words_to_bytes(ip6);
     } else {
         return Ok(1);
@@ -828,15 +841,26 @@ fn try_getsockopt(ctx: SockoptContext) -> Result<i32, i64> {
     };
 
     if let Some(meta) = unsafe { TUPLE_TO_META.get(&key) } {
-        let needed = core::mem::size_of::<ConnMeta>();
+        const NEEDED: usize = core::mem::size_of::<ConnMeta>();
         let optval = unsafe { opt.__bindgen_anon_2.optval } as *mut u8;
         let optval_end = unsafe { opt.__bindgen_anon_3.optval_end } as *mut u8;
-        if !optval.is_null() && (optval as usize + needed) <= (optval_end as usize) {
-            unsafe {
-                core::ptr::write_unaligned(optval as *mut ConnMeta, *meta);
+        if !optval.is_null() && unsafe { optval.add(NEEDED) <= optval_end } {
+            // Copy ConnMeta word-by-word to avoid LLVM emitting an unresolved memcpy
+            // and write optlen/retval with volatile 32-bit stores so LLVM cannot merge
+            // them into an illegal 64-bit bpf_sockopt context store.
+            let src = meta as *const ConnMeta as *const u64;
+            let dst = optval as *mut u64;
+            let mut i = 0usize;
+            while i < NEEDED / 8 {
+                unsafe {
+                    core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+                }
+                i += 1;
             }
-            opt.optlen = needed as i32;
-            opt.retval = 0;
+            unsafe {
+                core::ptr::write_volatile(&mut opt.optlen, NEEDED as i32);
+                core::ptr::write_volatile(&mut opt.retval, 0);
+            }
         }
     }
 

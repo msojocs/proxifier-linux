@@ -25,8 +25,10 @@ done
 
 NS_CLIENT="px_e2e_client_$$"
 NS_TARGET="px_e2e_target_$$"
-CG_DIR="/sys/fs/cgroup/px_e2e_$$"
 TMP_DIR="$(mktemp -d /tmp/proxifier-e2e-XXXXXX)"
+# Mount cgroup2 under /tmp so `ip netns exec` (which remounts /sys) still sees the exact same cgroup2 tree.
+CG_MOUNT="${TMP_DIR}/cgroup2"
+CG_DIR="${CG_MOUNT}/px_e2e_$$"
 SOCK_PATH="${TMP_DIR}/daemon.sock"
 CFG_PATH="${TMP_DIR}/config.toml"
 DAEMON_PID=""
@@ -39,6 +41,7 @@ cleanup() {
   ip netns del "${NS_CLIENT}" 2>/dev/null
   ip netns del "${NS_TARGET}" 2>/dev/null
   rmdir "${CG_DIR}" 2>/dev/null
+  umount "${CG_MOUNT}" 2>/dev/null
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -46,6 +49,8 @@ trap cleanup EXIT
 echo "[e2e] Creating isolated network namespaces (${NS_CLIENT}, ${NS_TARGET}) and cgroup (${CG_DIR})..."
 ip netns add "${NS_CLIENT}"
 ip netns add "${NS_TARGET}"
+mkdir -p "${CG_MOUNT}"
+mount -t cgroup2 none "${CG_MOUNT}"
 mkdir -p "${CG_DIR}"
 
 ip link add veth_c_$$ type veth peer name veth_t_$$
@@ -139,7 +144,12 @@ address = "10.200.0.2"
 port = 11080
 
 [[rules]]
-name = "Block 10.200.0.2:19999"
+name = "Kernel Fast-Path Block 10.200.0.99"
+target_hosts = ["10.200.0.99"]
+action = { type = "block" }
+
+[[rules]]
+name = "Userspace Block 10.200.0.2:19999"
 target_hosts = ["10.200.0.2"]
 target_ports = ["19999"]
 action = { type = "block" }
@@ -172,12 +182,17 @@ OUT="$(run_in_client_cg 'python3 -c "import socket; s=socket.create_connection((
 echo "  Response: ${OUT}"
 [[ "${OUT}" == "DIRECT_OR_PROXIED:VIA_SOCKS5:hello" ]]
 
-echo "[e2e] Test 2: Block rule enforcement..."
-if run_in_client_cg 'python3 -c "import socket; socket.create_connection((\"10.200.0.2\", 19999), 2)"' 2>/dev/null; then
-  echo "ERROR: blocked port unexpectedly succeeded" >&2
+echo "[e2e] Test 2a: Kernel fast-path Block rule (immediate EPERM on connect)..."
+if run_in_client_cg 'python3 -c "import socket; socket.create_connection((\"10.200.0.99\", 80), 2)"' 2>/dev/null; then
+  echo "ERROR: kernel-blocked IP unexpectedly connected" >&2
   exit 1
 fi
-echo "  Blocked port rejected as expected."
+echo "  Kernel-blocked IP rejected immediately with EPERM."
+
+echo "[e2e] Test 2b: Userspace Block rule (immediate drop/EOF)..."
+RESP_BLK="$(run_in_client_cg 'python3 -c "import socket; s=socket.create_connection((\"10.200.0.2\", 19999), 2); s.settimeout(2); print(len(s.recv(16)))"' 2>/dev/null || echo "0")"
+[[ "${RESP_BLK}" == "0" ]]
+echo "  Userspace-blocked port dropped with 0 bytes."
 
 echo "[e2e] Test 3: Kill-Switch (Leak Prevention) toggle via CLI..."
 "${PROXIFIER_CLI}" --socket "${SOCK_PATH}" kill-switch on

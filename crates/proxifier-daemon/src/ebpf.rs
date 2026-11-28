@@ -86,7 +86,7 @@ impl EbpfRuntime {
                 .context("missing eBPF program `sock_ops_handler`")?
                 .try_into()?;
             prog.load().context("failed to load sock_ops_handler")?;
-            prog.attach(&cgroup_file, CgroupAttachMode::AllowMultiple)
+            prog.attach(&cgroup_file, CgroupAttachMode::Single)
                 .context("failed to attach sock_ops_handler")?;
         }
 
@@ -96,7 +96,7 @@ impl EbpfRuntime {
                 .context("missing eBPF program `getsockopt_handler`")?
                 .try_into()?;
             prog.load().context("failed to load getsockopt_handler")?;
-            prog.attach(&cgroup_file, CgroupAttachMode::AllowMultiple)
+            prog.attach(&cgroup_file, CgroupAttachMode::Single)
                 .context("failed to attach getsockopt_handler")?;
         }
 
@@ -202,7 +202,7 @@ fn attach_cgroup_sock_addr(ebpf: &mut Ebpf, name: &str, cgroup_file: &File) -> R
         .try_into()?;
     prog.load()
         .with_context(|| format!("failed to load eBPF program `{name}`"))?;
-    prog.attach(cgroup_file, CgroupAttachMode::AllowMultiple)
+    prog.attach(cgroup_file, CgroupAttachMode::Single)
         .with_context(|| format!("failed to attach eBPF program `{name}`"))?;
     Ok(())
 }
@@ -219,7 +219,7 @@ fn attach_cgroup_skb(
         .try_into()?;
     prog.load()
         .with_context(|| format!("failed to load eBPF program `{name}`"))?;
-    prog.attach(cgroup_file, attach_type, CgroupAttachMode::AllowMultiple)
+    prog.attach(cgroup_file, attach_type, CgroupAttachMode::Single)
         .with_context(|| format!("failed to attach eBPF program `{name}`"))?;
     Ok(())
 }
