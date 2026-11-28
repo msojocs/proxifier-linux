@@ -37,6 +37,8 @@ pub enum FastAction {
     Block = 3,
     /// Redirect directly to local proxy listener.
     RedirectProxy = 4,
+    /// Redirect to built-in DNS engine.
+    RedirectDns = 5,
 }
 
 impl FastAction {
@@ -47,6 +49,7 @@ impl FastAction {
             2 => Self::BypassSilent,
             3 => Self::Block,
             4 => Self::RedirectProxy,
+            5 => Self::RedirectDns,
             _ => Self::InspectInUserspace,
         }
     }
@@ -62,14 +65,25 @@ pub struct GlobalConfig {
     pub default_fast_action: u8,
     /// 1 = track Direct socket byte statistics via `cgroup_skb`.
     pub track_direct_stats: u8,
-    pub _pad0: u8,
+    /// 1 = intercept outbound port 53 (including 127.0.0.53) to built-in DNS engine.
+    pub intercept_dns: u8,
+    /// 1 = intercept non-DNS UDP traffic to local UDP proxy port.
+    pub intercept_udp: u8,
+    pub _pad0: [u8; 3],
     /// Local IPv4 proxy TCP listener port in host byte order.
     pub proxy_port_v4: u16,
     /// Local IPv6 proxy TCP listener port in host byte order.
     pub proxy_port_v6: u16,
+    /// Local IPv4 proxy UDP listener port in host byte order.
+    pub udp_proxy_port_v4: u16,
+    /// Local IPv6 proxy UDP listener port in host byte order.
+    pub udp_proxy_port_v6: u16,
+    /// Local built-in DNS listener port (UDP & TCP) in host byte order.
+    pub dns_port_v4: u16,
+    /// Local IPv6 built-in DNS listener port (UDP & TCP) in host byte order.
+    pub dns_port_v6: u16,
     /// Socket mark value exempted from interception (`PROXIFIER_SO_MARK`).
     pub exempt_mark: u32,
-    pub _pad1: u32,
     /// Minimum interval (nanoseconds) between periodic Direct stats RingBuf events per socket.
     pub stats_report_interval_ns: u64,
 }
@@ -80,11 +94,16 @@ impl GlobalConfig {
             enabled: 0,
             default_fast_action: FastAction::InspectInUserspace as u8,
             track_direct_stats: 1,
-            _pad0: 0,
+            intercept_dns: 1,
+            intercept_udp: 1,
+            _pad0: [0; 3],
             proxy_port_v4: 10888,
             proxy_port_v6: 10889,
+            udp_proxy_port_v4: 10890,
+            udp_proxy_port_v6: 10891,
+            dns_port_v4: 10853,
+            dns_port_v6: 10854,
             exempt_mark: PROXIFIER_SO_MARK,
-            _pad1: 0,
             stats_report_interval_ns: 1_000_000_000, // 1s
         }
     }

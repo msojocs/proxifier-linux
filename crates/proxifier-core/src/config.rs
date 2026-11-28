@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,7 +23,11 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub daemon: DaemonConfig,
     #[serde(default)]
+    pub dns: DnsConfig,
+    #[serde(default)]
     pub proxies: Vec<ProxyServerConfig>,
+    #[serde(default)]
+    pub chains: Vec<ProxyChainConfig>,
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
     #[serde(default)]
@@ -41,9 +46,33 @@ pub struct DaemonConfig {
     /// Local IPv6 TCP listener port for redirected traffic.
     #[serde(default = "default_listen_port_v6")]
     pub listen_port_v6: u16,
+    /// Local IPv4 UDP listener port for redirected UDP traffic.
+    #[serde(default = "default_udp_listen_port_v4")]
+    pub udp_listen_port_v4: u16,
+    /// Local IPv6 UDP listener port for redirected UDP traffic.
+    #[serde(default = "default_udp_listen_port_v6")]
+    pub udp_listen_port_v6: u16,
+    /// Local IPv4 built-in DNS listener port (UDP & TCP).
+    #[serde(default = "default_dns_listen_port_v4")]
+    pub dns_listen_port_v4: u16,
+    /// Local IPv6 built-in DNS listener port (UDP & TCP).
+    #[serde(default = "default_dns_listen_port_v6")]
+    pub dns_listen_port_v6: u16,
+    /// Unix Domain Socket path for IPC control & event streaming.
+    #[serde(default = "default_ipc_socket_path")]
+    pub ipc_socket_path: String,
     /// Cgroup v2 path to attach eBPF programs to.
     #[serde(default = "default_cgroup_path")]
     pub cgroup_path: String,
+    /// Whether to intercept non-DNS UDP traffic in kernel space.
+    #[serde(default = "default_true")]
+    pub intercept_udp: bool,
+    /// Whether to peek TLS ClientHello SNI when no Fake-IP hostname is present.
+    #[serde(default = "default_true")]
+    pub sniff_tls_sni: bool,
+    /// Whether to peek plain HTTP Host headers when no Fake-IP hostname is present.
+    #[serde(default = "default_true")]
+    pub sniff_http_host: bool,
     /// Whether to collect Direct connection stats in kernel space.
     #[serde(default = "default_true")]
     pub track_direct_stats: bool,
@@ -60,6 +89,21 @@ fn default_listen_port_v4() -> u16 {
 }
 fn default_listen_port_v6() -> u16 {
     10889
+}
+fn default_udp_listen_port_v4() -> u16 {
+    10890
+}
+fn default_udp_listen_port_v6() -> u16 {
+    10891
+}
+fn default_dns_listen_port_v4() -> u16 {
+    10853
+}
+fn default_dns_listen_port_v6() -> u16 {
+    10854
+}
+fn default_ipc_socket_path() -> String {
+    "/run/proxifier/daemon.sock".to_string()
 }
 fn default_cgroup_path() -> String {
     "/sys/fs/cgroup".to_string()
@@ -79,10 +123,101 @@ impl Default for DaemonConfig {
         Self {
             listen_port_v4: default_listen_port_v4(),
             listen_port_v6: default_listen_port_v6(),
+            udp_listen_port_v4: default_udp_listen_port_v4(),
+            udp_listen_port_v6: default_udp_listen_port_v6(),
+            dns_listen_port_v4: default_dns_listen_port_v4(),
+            dns_listen_port_v6: default_dns_listen_port_v6(),
+            ipc_socket_path: default_ipc_socket_path(),
             cgroup_path: default_cgroup_path(),
+            intercept_udp: true,
+            sniff_tls_sni: true,
+            sniff_http_host: true,
             track_direct_stats: true,
             stats_report_interval_ms: default_stats_interval_ms(),
             connect_timeout_secs: default_connect_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsMode {
+    /// Resolve hostnames through proxy using local Fake-IP mapping.
+    Proxy,
+    /// Resolve hostnames via local upstream DNS while caching IP -> Domain.
+    Local,
+    /// Use local DNS when reachable; automatically switch to Fake-IP proxy mode if unavailable.
+    #[default]
+    Auto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsConfig {
+    /// Enable kernel DNS (:53 / 127.0.0.53) interception into built-in DNS engine.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Hostname resolution mode.
+    #[serde(default)]
+    pub mode: DnsMode,
+    /// IPv4 Fake-IP pool CIDR (RFC 2544 benchmark block recommended).
+    #[serde(default = "default_fake_ip_v4")]
+    pub fake_ip_v4_cidr: String,
+    /// IPv6 Fake-IP pool CIDR.
+    #[serde(default = "default_fake_ip_v6")]
+    pub fake_ip_v6_cidr: String,
+    /// DNS response TTL in seconds for Fake-IP answers.
+    #[serde(default = "default_fake_ip_ttl")]
+    pub fake_ip_ttl_secs: u32,
+    /// Upstream DNS servers (`ip:port`) used for local resolution & exclusion list queries.
+    #[serde(default = "default_upstream_dns")]
+    pub upstream_servers: Vec<String>,
+    /// Wildcard exclusion list always resolved locally (e.g. `*.local`, `localhost`).
+    #[serde(default = "default_dns_exclusions")]
+    pub exclusion_list: Vec<String>,
+    /// Exclude single-label hostnames (no dots, e.g. `my-nas`) from proxy DNS.
+    #[serde(default = "default_true")]
+    pub exclude_simple_hostnames: bool,
+    /// Interval (seconds) for probing local DNS availability in `Auto` mode.
+    #[serde(default = "default_auto_check_interval")]
+    pub auto_check_interval_secs: u64,
+}
+
+fn default_fake_ip_v4() -> String {
+    "198.18.0.0/15".to_string()
+}
+fn default_fake_ip_v6() -> String {
+    "fc00:dead::/48".to_string()
+}
+fn default_fake_ip_ttl() -> u32 {
+    15
+}
+fn default_upstream_dns() -> Vec<String> {
+    vec!["1.1.1.1:53".to_string(), "8.8.8.8:53".to_string()]
+}
+fn default_dns_exclusions() -> Vec<String> {
+    vec![
+        "localhost".to_string(),
+        "*.local".to_string(),
+        "*.lan".to_string(),
+        "*.localdomain".to_string(),
+    ]
+}
+fn default_auto_check_interval() -> u64 {
+    30
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: DnsMode::Auto,
+            fake_ip_v4_cidr: default_fake_ip_v4(),
+            fake_ip_v6_cidr: default_fake_ip_v6(),
+            fake_ip_ttl_secs: default_fake_ip_ttl(),
+            upstream_servers: default_upstream_dns(),
+            exclusion_list: default_dns_exclusions(),
+            exclude_simple_hostnames: true,
+            auto_check_interval_secs: default_auto_check_interval(),
         }
     }
 }
@@ -91,6 +226,8 @@ impl Default for DaemonConfig {
 #[serde(rename_all = "snake_case")]
 pub enum ProxyProtocol {
     Socks5,
+    Socks4,
+    Socks4a,
     HttpConnect,
 }
 
@@ -122,6 +259,60 @@ impl ProxyServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyChainType {
+    /// Sequential multi-hop tunnel: Client -> A -> B -> ... -> Target.
+    Simple,
+    /// Active-passive failover: tries primary first, fails over on timeout/error.
+    Redundancy,
+    /// Distributes connections across healthy members via weighted round-robin.
+    LoadBalancing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyChainMember {
+    pub proxy_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Relative weight used by `LoadBalancing` chains (defaults to 1).
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyChainConfig {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub chain_type: ProxyChainType,
+    pub members: Vec<ProxyChainMember>,
+    /// Per-proxy connection timeout in seconds (overrides daemon default when set).
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    /// Background health recheck interval in seconds for failed proxies (0 = disabled).
+    #[serde(default = "default_recheck_interval")]
+    pub recheck_interval_secs: u64,
+    /// For `Redundancy` / `LoadBalancing`: connect directly if every proxy in the chain fails.
+    #[serde(default)]
+    pub fallback_direct: bool,
+}
+
+fn default_recheck_interval() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleProtocol {
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleAction {
@@ -130,6 +321,9 @@ pub enum RuleAction {
     Block,
     Proxy {
         proxy_id: String,
+    },
+    Chain {
+        chain_id: String,
     },
 }
 
@@ -147,6 +341,9 @@ pub struct RuleConfig {
     /// Target ports: single (`443`), semicolon/comma separated, or ranges (`1000-2000`) (empty = Any).
     #[serde(default)]
     pub target_ports: Vec<String>,
+    /// Transport protocols (`tcp`, `udp`; empty = Any).
+    #[serde(default)]
+    pub protocols: Vec<RuleProtocol>,
     pub action: RuleAction,
 }
 
@@ -163,6 +360,19 @@ impl ProfileConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.dns.fake_ip_v4_cidr.parse::<Ipv4Net>().map_err(|_| {
+            ConfigError::Validation(format!(
+                "invalid dns.fake_ip_v4_cidr '{}'",
+                self.dns.fake_ip_v4_cidr
+            ))
+        })?;
+        self.dns.fake_ip_v6_cidr.parse::<Ipv6Net>().map_err(|_| {
+            ConfigError::Validation(format!(
+                "invalid dns.fake_ip_v6_cidr '{}'",
+                self.dns.fake_ip_v6_cidr
+            ))
+        })?;
+
         let mut proxy_ids = HashSet::new();
         for p in &self.proxies {
             if p.id.trim().is_empty() {
@@ -182,13 +392,46 @@ impl ProfileConfig {
             }
         }
 
-        let check_action = |action: &RuleAction, ctx: &str| -> Result<(), ConfigError> {
-            if let RuleAction::Proxy { proxy_id } = action
-                && !proxy_ids.contains(proxy_id.as_str())
-            {
+        let mut chain_ids = HashSet::new();
+        for c in &self.chains {
+            if c.id.trim().is_empty() {
+                return Err(ConfigError::Validation("chain id cannot be empty".into()));
+            }
+            if !chain_ids.insert(c.id.as_str()) {
                 return Err(ConfigError::Validation(format!(
-                    "{ctx} references unknown proxy_id '{proxy_id}'"
+                    "duplicate chain id: {}",
+                    c.id
                 )));
+            }
+            if c.members.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "chain '{}' must have at least one member",
+                    c.id
+                )));
+            }
+            for m in &c.members {
+                if !proxy_ids.contains(m.proxy_id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "chain '{}' references unknown proxy_id '{}'",
+                        c.id, m.proxy_id
+                    )));
+                }
+            }
+        }
+
+        let check_action = |action: &RuleAction, ctx: &str| -> Result<(), ConfigError> {
+            match action {
+                RuleAction::Proxy { proxy_id } if !proxy_ids.contains(proxy_id.as_str()) => {
+                    return Err(ConfigError::Validation(format!(
+                        "{ctx} references unknown proxy_id '{proxy_id}'"
+                    )));
+                }
+                RuleAction::Chain { chain_id } if !chain_ids.contains(chain_id.as_str()) => {
+                    return Err(ConfigError::Validation(format!(
+                        "{ctx} references unknown chain_id '{chain_id}'"
+                    )));
+                }
+                _ => {}
             }
             Ok(())
         };
@@ -203,6 +446,10 @@ impl ProfileConfig {
     pub fn find_proxy(&self, id: &str) -> Option<&ProxyServerConfig> {
         self.proxies.iter().find(|p| p.id == id)
     }
+
+    pub fn find_chain(&self, id: &str) -> Option<&ProxyChainConfig> {
+        self.chains.iter().find(|c| c.id == id)
+    }
 }
 
 #[cfg(test)]
@@ -210,7 +457,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_profile() {
+    fn parses_valid_profile_with_chains_and_dns() {
         let raw = r#"
 name = "Work"
 
@@ -218,31 +465,53 @@ name = "Work"
 listen_port_v4 = 10888
 listen_port_v6 = 10889
 
+[dns]
+enabled = true
+mode = "proxy"
+fake_ip_v4_cidr = "198.18.0.0/15"
+exclusion_list = ["*.local", "localhost"]
+
 [[proxies]]
-id = "local-s5"
+id = "hop-1"
 protocol = "socks5"
 address = "127.0.0.1"
 port = 1080
 
+[[proxies]]
+id = "hop-2"
+protocol = "http_connect"
+address = "127.0.0.1"
+port = 8080
+
+[[chains]]
+id = "multi-hop"
+chain_type = "simple"
+members = [
+    { proxy_id = "hop-1", enabled = true },
+    { proxy_id = "hop-2", enabled = true },
+]
+
 [[rules]]
-name = "Curl via socks5"
+name = "Curl via chain"
 applications = ["curl", "/usr/bin/wget"]
 target_hosts = ["*.example.com", "10.0.0.0/8"]
 target_ports = ["80", "443", "8000-8080"]
-action = { type = "proxy", proxy_id = "local-s5" }
+protocols = ["tcp"]
+action = { type = "chain", chain_id = "multi-hop" }
 
 [default_action]
 type = "direct"
 "#;
         let cfg = ProfileConfig::from_toml_str(raw).expect("config should parse");
         assert_eq!(cfg.name, "Work");
-        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies.len(), 2);
+        assert_eq!(cfg.chains.len(), 1);
         assert_eq!(cfg.rules.len(), 1);
-        assert_eq!(cfg.default_action, RuleAction::Direct);
+        assert_eq!(cfg.dns.mode, DnsMode::Proxy);
     }
 
     #[test]
-    fn rejects_unknown_proxy_reference() {
+    fn rejects_unknown_proxy_and_chain_references() {
         let raw = r#"
 [[rules]]
 name = "Broken"
@@ -250,5 +519,13 @@ action = { type = "proxy", proxy_id = "missing" }
 "#;
         let err = ProfileConfig::from_toml_str(raw).unwrap_err();
         assert!(err.to_string().contains("unknown proxy_id 'missing'"));
+
+        let raw2 = r#"
+[[rules]]
+name = "Broken Chain"
+action = { type = "chain", chain_id = "no-such-chain" }
+"#;
+        let err2 = ProfileConfig::from_toml_str(raw2).unwrap_err();
+        assert!(err2.to_string().contains("unknown chain_id 'no-such-chain'"));
     }
 }

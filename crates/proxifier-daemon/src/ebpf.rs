@@ -14,16 +14,17 @@ use aya::Ebpf;
 use proxifier_common::{
     ConnMeta, EndpointKeyV4, EndpointKeyV6, GlobalConfig, KernelEvent, TupleKey, AF_INET, AF_INET6,
     EVENT_BLOCKED, EVENT_DIRECT_CLOSE, EVENT_DIRECT_OPEN, EVENT_DIRECT_STATS, IPPROTO_TCP,
-    PROXIFIER_SO_MARK, SO_PROXIFIER_META,
+    IPPROTO_UDP, PROXIFIER_SO_MARK, SO_PROXIFIER_META,
 };
-use proxifier_core::config::ProfileConfig;
+use proxifier_core::config::{ProfileConfig, RuleProtocol};
 use proxifier_core::proxy::decode_ebpf_addr;
 use proxifier_core::rules::KernelOffloadPlan;
+use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent};
 use tokio::io::unix::AsyncFd;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::proc_cache::ProcCache;
+use crate::state::{now_ms, DaemonContext};
 
 /// Holds the loaded eBPF object and active cgroup links in process memory.
 ///
@@ -56,7 +57,7 @@ impl EbpfRuntime {
 
         // Populate maps BEFORE attaching hooks so the very first intercepted
         // connection sees valid config and anti-loop exemptions.
-        populate_maps(&mut ebpf, profile, offload_plan)?;
+        populate_maps(&mut ebpf, profile, offload_plan, true)?;
 
         let cgroup_file = File::open(cgroup_path).with_context(|| {
             format!(
@@ -65,8 +66,19 @@ impl EbpfRuntime {
             )
         })?;
 
-        attach_cgroup_sock_addr(&mut ebpf, "connect4", &cgroup_file)?;
-        attach_cgroup_sock_addr(&mut ebpf, "connect6", &cgroup_file)?;
+        // TCP + Connected UDP + Unconnected UDP + Reverse Address Restore + getpeername
+        for prog_name in [
+            "connect4",
+            "connect6",
+            "sendmsg4",
+            "sendmsg6",
+            "recvmsg4",
+            "recvmsg6",
+            "getpeername4",
+            "getpeername6",
+        ] {
+            attach_cgroup_sock_addr(&mut ebpf, prog_name, &cgroup_file)?;
+        }
 
         {
             let prog: &mut SockOps = ebpf
@@ -116,8 +128,10 @@ impl EbpfRuntime {
             cgroup = %cgroup_path.display(),
             v4_cidrs = offload_plan.v4_cidrs.len(),
             v6_cidrs = offload_plan.v6_cidrs.len(),
+            dns_intercept = profile.dns.enabled,
+            udp_intercept = profile.daemon.intercept_udp,
             default_fast = ?offload_plan.default_fast_action,
-            "eBPF cgroup v2 programs loaded and attached"
+            "eBPF cgroup v2 programs loaded and attached (12 hooks)"
         );
 
         let runtime = Arc::new(Self {
@@ -125,6 +139,17 @@ impl EbpfRuntime {
             tuple_map: Mutex::new(tuple_map),
         });
         Ok((runtime, ring_buf))
+    }
+
+    /// Re-synchronizes eBPF maps in place on hot profile reload or enable/disable toggle.
+    pub fn sync_profile_maps(
+        &self,
+        profile: &ProfileConfig,
+        offload_plan: &KernelOffloadPlan,
+        enabled: bool,
+    ) -> Result<()> {
+        let mut ebpf = self.ebpf.lock().expect("ebpf lock poisoned");
+        populate_maps(&mut ebpf, profile, offload_plan, enabled)
     }
 
     /// Gracefully pauses interception in kernel space before process teardown.
@@ -139,18 +164,14 @@ impl EbpfRuntime {
         }
     }
 
-    /// Retrieves original destination and process metadata for an accepted redirected socket.
-    ///
-    /// Strategy 1: invoke `getsockopt(SOL_IP, SO_PROXIFIER_META)` serviced by our
-    /// `cgroup/getsockopt` eBPF program.
-    /// Strategy 2: fallback directly to querying the `TUPLE_TO_META` BPF map by peer address.
+    /// Retrieves original destination and process metadata for an accepted redirected TCP socket.
     pub fn lookup_conn_meta(&self, stream: &TcpStream, peer_addr: SocketAddr) -> Option<ConnMeta> {
         if let Some(meta) = getsockopt_conn_meta(stream) {
-            self.remove_tuple_entry(peer_addr);
+            self.remove_tuple_entry(peer_addr, IPPROTO_TCP);
             return Some(meta);
         }
 
-        let key = socket_addr_to_tuple_key(peer_addr);
+        let key = socket_addr_to_tuple_key(peer_addr, IPPROTO_TCP);
         let mut map = self.tuple_map.lock().expect("tuple_map lock poisoned");
         let meta = map.get(&key, 0).ok();
         if meta.is_some() {
@@ -159,8 +180,15 @@ impl EbpfRuntime {
         meta
     }
 
-    fn remove_tuple_entry(&self, peer_addr: SocketAddr) {
-        let key = socket_addr_to_tuple_key(peer_addr);
+    /// Looks up original destination and process metadata for an intercepted UDP datagram.
+    pub fn lookup_udp_meta(&self, peer_addr: SocketAddr) -> Option<ConnMeta> {
+        let key = socket_addr_to_tuple_key(peer_addr, IPPROTO_UDP);
+        let map = self.tuple_map.lock().expect("tuple_map lock poisoned");
+        map.get(&key, 0).ok()
+    }
+
+    fn remove_tuple_entry(&self, peer_addr: SocketAddr, proto: u8) {
+        let key = socket_addr_to_tuple_key(peer_addr, proto);
         if let Ok(mut map) = self.tuple_map.lock() {
             let _ = map.remove(&key);
         }
@@ -200,6 +228,7 @@ fn populate_maps(
     ebpf: &mut Ebpf,
     profile: &ProfileConfig,
     offload_plan: &KernelOffloadPlan,
+    enabled: bool,
 ) -> Result<()> {
     // 1. Exempt proxifierd's own PID.
     {
@@ -209,15 +238,18 @@ fn populate_maps(
         )?;
         let my_pid = std::process::id();
         exempt.insert(my_pid, 1, 0)?;
-        info!(pid = my_pid, "registered daemon PID in EXEMPT_PIDS");
     }
 
-    // 2. Register configured proxy endpoints to prevent recursive interception loops.
+    // 2. Refresh configured proxy endpoints to prevent recursive interception loops.
     {
         let mut eps_v4: BpfHashMap<_, EndpointKeyV4, u8> = BpfHashMap::try_from(
             ebpf.map_mut("PROXY_ENDPOINTS_V4")
                 .context("missing PROXY_ENDPOINTS_V4 map")?,
         )?;
+        let old_keys: Vec<_> = eps_v4.keys().filter_map(Result::ok).collect();
+        for k in old_keys {
+            let _ = eps_v4.remove(&k);
+        }
         for proxy in &profile.proxies {
             if let Some(SocketAddr::V4(v4)) = proxy.socket_addr() {
                 let key = EndpointKeyV4 {
@@ -234,6 +266,10 @@ fn populate_maps(
             ebpf.map_mut("PROXY_ENDPOINTS_V6")
                 .context("missing PROXY_ENDPOINTS_V6 map")?,
         )?;
+        let old_keys: Vec<_> = eps_v6.keys().filter_map(Result::ok).collect();
+        for k in old_keys {
+            let _ = eps_v6.remove(&k);
+        }
         for proxy in &profile.proxies {
             if let Some(SocketAddr::V6(v6)) = proxy.socket_addr() {
                 let key = EndpointKeyV6 {
@@ -246,7 +282,7 @@ fn populate_maps(
         }
     }
 
-    // 3. Populate LPM fast-path CIDR rules.
+    // 3. Refresh LPM fast-path CIDR rules.
     {
         let mut trie_v4: LpmTrie<_, [u8; 4], u8> = LpmTrie::try_from(
             ebpf.map_mut("FAST_CIDR_V4")
@@ -268,21 +304,26 @@ fn populate_maps(
         }
     }
 
-    // 4. Write GLOBAL_CONFIG last to enable interception atomically.
+    // 4. Write GLOBAL_CONFIG last to toggle/update interception atomically.
     {
         let mut cfg_map: Array<_, GlobalConfig> = Array::try_from(
             ebpf.map_mut("GLOBAL_CONFIG")
                 .context("missing GLOBAL_CONFIG map")?,
         )?;
         let cfg = GlobalConfig {
-            enabled: 1,
+            enabled: u8::from(enabled),
             default_fast_action: offload_plan.default_fast_action as u8,
             track_direct_stats: u8::from(profile.daemon.track_direct_stats),
-            _pad0: 0,
+            intercept_dns: u8::from(profile.dns.enabled),
+            intercept_udp: u8::from(profile.daemon.intercept_udp),
+            _pad0: [0; 3],
             proxy_port_v4: profile.daemon.listen_port_v4,
             proxy_port_v6: profile.daemon.listen_port_v6,
+            udp_proxy_port_v4: profile.daemon.udp_listen_port_v4,
+            udp_proxy_port_v6: profile.daemon.udp_listen_port_v6,
+            dns_port_v4: profile.daemon.dns_listen_port_v4,
+            dns_port_v6: profile.daemon.dns_listen_port_v6,
             exempt_mark: PROXIFIER_SO_MARK,
-            _pad1: 0,
             stats_report_interval_ns: profile
                 .daemon
                 .stats_report_interval_ms
@@ -315,7 +356,7 @@ fn getsockopt_conn_meta(stream: &TcpStream) -> Option<ConnMeta> {
     None
 }
 
-fn socket_addr_to_tuple_key(addr: SocketAddr) -> TupleKey {
+fn socket_addr_to_tuple_key(addr: SocketAddr, proto: u8) -> TupleKey {
     match addr {
         SocketAddr::V4(v4) => {
             let mut ip = [0u8; 16];
@@ -324,7 +365,7 @@ fn socket_addr_to_tuple_key(addr: SocketAddr) -> TupleKey {
                 local_ip: ip,
                 local_port: v4.port(),
                 family: AF_INET,
-                proto: IPPROTO_TCP,
+                proto,
             }
         }
         SocketAddr::V6(v6) => {
@@ -335,22 +376,23 @@ fn socket_addr_to_tuple_key(addr: SocketAddr) -> TupleKey {
                     local_ip: ip,
                     local_port: v6.port(),
                     family: AF_INET,
-                    proto: IPPROTO_TCP,
+                    proto,
                 }
             } else {
                 TupleKey {
                     local_ip: v6.ip().octets(),
                     local_port: v6.port(),
                     family: AF_INET6,
-                    proto: IPPROTO_TCP,
+                    proto,
                 }
             }
         }
     }
 }
 
-/// Spawns an epoll-driven asynchronous consumer for the kernel `EVENTS` RingBuf.
-pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, proc_cache: Arc<ProcCache>) {
+/// Spawns an epoll-driven asynchronous consumer for the kernel `EVENTS` RingBuf,
+/// publishing kernel fast-path Direct and Blocked events into the unified registry & IPC stream.
+pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext>) {
     tokio::spawn(async move {
         // aya 0.13 RingBuf implements AsRawFd (not AsFd yet).
         #[allow(deprecated)]
@@ -373,9 +415,15 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, proc_cache: Arc<ProcCa
                     continue;
                 }
                 let ev = unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<KernelEvent>()) };
-                let proc_info = proc_cache.resolve(ev.pid, &ev.comm);
-                let dst = decode_ebpf_addr(ev.family, ev.dst_ip, ev.dst_port)
-                    .map(|a| a.to_string())
+                let proc_info = ctx.proc_cache.resolve(ev.pid, &ev.comm);
+                let protocol = if ev.proto == IPPROTO_UDP {
+                    RuleProtocol::Udp
+                } else {
+                    RuleProtocol::Tcp
+                };
+                let dst_addr = decode_ebpf_addr(ev.family, ev.dst_ip, ev.dst_port);
+                let dst_ip_str = dst_addr
+                    .map(|a| a.ip().to_string())
                     .unwrap_or_else(|| {
                         let ip: IpAddr = if ev.family == AF_INET {
                             IpAddr::V4(std::net::Ipv4Addr::new(
@@ -387,47 +435,101 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, proc_cache: Arc<ProcCa
                         } else {
                             IpAddr::V6(std::net::Ipv6Addr::from(ev.dst_ip))
                         };
-                        format!("{ip}:{}", ev.dst_port)
+                        ip.to_string()
                     });
+                let dst_host = dst_addr.and_then(|a| {
+                    ctx.active
+                        .load()
+                        .dns
+                        .resolve_ip_to_domain(a.ip())
+                        .map(|(d, _)| d)
+                });
 
                 match ev.kind {
                     EVENT_BLOCKED => {
+                        let conn_id = ctx.connections.alloc_id();
+                        let snap = ConnectionSnapshot {
+                            conn_id,
+                            pid: ev.pid,
+                            app_name: proc_info.display_name().to_string(),
+                            exe_path: proc_info.exe_path.clone(),
+                            protocol,
+                            dst_ip: dst_ip_str.clone(),
+                            dst_host,
+                            dst_port: ev.dst_port,
+                            rule_name: "Kernel Fast-Path".into(),
+                            via: "Blocked".into(),
+                            status: ConnectionStatus::Blocked,
+                            tx_bytes: 0,
+                            rx_bytes: 0,
+                            started_at_ms: now_ms(),
+                            kernel_fast_path: true,
+                        };
+                        ctx.connections.record_immediate(snap.clone());
+                        ctx.emit(DaemonEvent::ConnectionOpened(snap));
                         info!(
                             app = proc_info.display_name(),
                             pid = ev.pid,
-                            uid = ev.uid,
-                            dst = %dst,
+                            dst = %format!("{dst_ip_str}:{}", ev.dst_port),
                             action = "BLOCK (kernel)",
                             "connection blocked in kernel fast-path"
                         );
                     }
                     EVENT_DIRECT_OPEN => {
-                        debug!(
-                            app = proc_info.display_name(),
-                            pid = ev.pid,
-                            dst = %dst,
-                            cookie = ev.sock_cookie,
-                            "direct fast-path connection opened"
-                        );
+                        let conn_id = ctx.connections.alloc_id();
+                        let snap = ConnectionSnapshot {
+                            conn_id,
+                            pid: ev.pid,
+                            app_name: proc_info.display_name().to_string(),
+                            exe_path: proc_info.exe_path.clone(),
+                            protocol,
+                            dst_ip: dst_ip_str.clone(),
+                            dst_host,
+                            dst_port: ev.dst_port,
+                            rule_name: "Kernel Fast-Path".into(),
+                            via: "Direct (kernel)".into(),
+                            status: ConnectionStatus::Active,
+                            tx_bytes: 0,
+                            rx_bytes: 0,
+                            started_at_ms: now_ms(),
+                            kernel_fast_path: true,
+                        };
+                        ctx.connections
+                            .register_active(snap.clone(), None, Some(ev.sock_cookie));
+                        ctx.emit(DaemonEvent::ConnectionOpened(snap));
                     }
                     EVENT_DIRECT_STATS => {
+                        if let Some(conn_id) =
+                            ctx.connections
+                                .update_by_cookie(ev.sock_cookie, ev.tx_bytes, ev.rx_bytes)
+                        {
+                            ctx.emit(DaemonEvent::ConnectionUpdated {
+                                conn_id,
+                                tx_bytes: ev.tx_bytes,
+                                rx_bytes: ev.rx_bytes,
+                            });
+                        }
+                    }
+                    EVENT_DIRECT_CLOSE => {
+                        if let Some(conn_id) = ctx.connections.close_by_cookie(
+                            ev.sock_cookie,
+                            ev.tx_bytes,
+                            ev.rx_bytes,
+                            ConnectionStatus::Closed,
+                        ) {
+                            ctx.emit(DaemonEvent::ConnectionClosed {
+                                conn_id,
+                                tx_bytes: ev.tx_bytes,
+                                rx_bytes: ev.rx_bytes,
+                                status: ConnectionStatus::Closed,
+                            });
+                        }
                         debug!(
                             app = proc_info.display_name(),
                             pid = ev.pid,
-                            dst = %dst,
+                            dst = %format!("{dst_ip_str}:{}", ev.dst_port),
                             tx_bytes = ev.tx_bytes,
                             rx_bytes = ev.rx_bytes,
-                            "direct fast-path traffic update"
-                        );
-                    }
-                    EVENT_DIRECT_CLOSE => {
-                        info!(
-                            app = proc_info.display_name(),
-                            pid = ev.pid,
-                            dst = %dst,
-                            tx_bytes = ev.tx_bytes,
-                            rx_bytes = ev.rx_bytes,
-                            action = "DIRECT (kernel)",
                             "direct fast-path connection closed"
                         );
                     }

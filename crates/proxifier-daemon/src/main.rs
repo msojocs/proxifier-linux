@@ -1,6 +1,10 @@
+mod dns_server;
 mod ebpf;
+mod ipc_server;
 mod proc_cache;
 mod server;
+mod state;
+mod udp_server;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,13 +13,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use proxifier_core::config::ProfileConfig;
-use proxifier_core::rules::CompiledRuleSet;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::dns_server::{bind_dns_listeners, spawn_dns_servers};
 use crate::ebpf::{spawn_ringbuf_consumer, EbpfRuntime};
+use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server};
 use crate::proc_cache::ProcCache;
-use crate::server::{bind_tcp_listeners, spawn_tcp_accept_loops, ProxyServerState};
+use crate::server::{bind_tcp_listeners, spawn_tcp_accept_loops};
+use crate::state::{ActiveRuntime, DaemonContext};
+use crate::udp_server::{bind_udp_listeners, spawn_udp_servers};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +39,10 @@ struct Cli {
     #[arg(long)]
     cgroup: Option<PathBuf>,
 
+    /// Override Unix Domain Socket path for IPC
+    #[arg(long)]
+    ipc_socket: Option<PathBuf>,
+
     /// Path to compiled `proxifier-ebpf` ELF object
     #[arg(
         long,
@@ -39,7 +50,7 @@ struct Cli {
     )]
     ebpf_path: PathBuf,
 
-    /// Run without loading/attaching eBPF programs (useful for unprivileged config/listener checks)
+    /// Run without loading/attaching eBPF programs (useful for unprivileged config/IPC/DNS tests)
     #[arg(long)]
     dry_run: bool,
 
@@ -61,49 +72,76 @@ async fn main() -> Result<()> {
 
     let profile = ProfileConfig::from_file(&cli.config)
         .with_context(|| format!("failed to load profile from {}", cli.config.display()))?;
-    let rules = CompiledRuleSet::compile(&profile).context("failed to compile rules")?;
-    let offload_plan = rules.build_kernel_offload_plan();
+    let active_runtime = ActiveRuntime::build(cli.config.clone(), profile)?;
+    let offload_plan = active_runtime.rules.build_kernel_offload_plan();
 
     info!(
-        profile = %profile.name,
-        proxies = profile.proxies.len(),
-        rules = profile.rules.len(),
+        profile = %active_runtime.profile.name,
+        proxies = active_runtime.profile.proxies.len(),
+        chains = active_runtime.profile.chains.len(),
+        rules = active_runtime.profile.rules.len(),
+        dns_mode = ?active_runtime.profile.dns.mode,
         offload_v4 = offload_plan.v4_cidrs.len(),
         offload_v6 = offload_plan.v6_cidrs.len(),
         default_fast = ?offload_plan.default_fast_action,
         "profile loaded and compiled"
     );
 
+    // 1. Bind all local listeners (TCP, UDP, DNS, IPC) BEFORE attaching eBPF hooks so
+    //    no redirected connection or datagram can arrive before listeners are ready.
+    let tcp_listeners = bind_tcp_listeners(&active_runtime.profile).await?;
+    let udp_listeners = bind_udp_listeners(&active_runtime.profile).await?;
+    let dns_listeners = bind_dns_listeners(&active_runtime.profile).await?;
+
+    let ipc_socket_path = cli
+        .ipc_socket
+        .unwrap_or_else(|| PathBuf::from(&active_runtime.profile.daemon.ipc_socket_path));
+    let ipc_listener = match bind_ipc_listener(&ipc_socket_path) {
+        Ok(b) => Some(b),
+        Err(err) if cli.dry_run => {
+            warn!(
+                socket = %ipc_socket_path.display(),
+                "IPC socket bind skipped in --dry-run (pass --ipc-socket /tmp/proxifier.sock to enable): {err}"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    let ipc_cleanup_path = ipc_listener.as_ref().map(|b| b.path.clone());
+
     let proc_cache = Arc::new(ProcCache::new(Duration::from_secs(5), 4096));
 
-    // Bind local transparent TCP listeners BEFORE attaching eBPF hooks so no
-    // redirected connection can arrive before the listener sockets are ready.
-    let listeners = bind_tcp_listeners(&profile).await?;
-
-    let ebpf_runtime = if cli.dry_run {
+    // 2. Load and attach eBPF programs (unless --dry-run).
+    let (ebpf_runtime, ring_buf_opt) = if cli.dry_run {
         info!("running in --dry-run mode (eBPF attachment skipped)");
-        None
+        (None, None)
     } else {
         let cgroup_path = cli
             .cgroup
-            .unwrap_or_else(|| PathBuf::from(&profile.daemon.cgroup_path));
+            .unwrap_or_else(|| PathBuf::from(&active_runtime.profile.daemon.cgroup_path));
 
-        // Bump memlock rlimit on older kernels (harmless no-op on 5.11+).
         bump_memlock_rlimit();
 
-        let (runtime, ring_buf) =
-            EbpfRuntime::load_and_attach(&cli.ebpf_path, &cgroup_path, &profile, &offload_plan)?;
-        spawn_ringbuf_consumer(ring_buf, Arc::clone(&proc_cache));
-        Some(runtime)
+        let (runtime, ring_buf) = EbpfRuntime::load_and_attach(
+            &cli.ebpf_path,
+            &cgroup_path,
+            &active_runtime.profile,
+            &offload_plan,
+        )?;
+        (Some(runtime), Some(ring_buf))
     };
 
-    let state = Arc::new(ProxyServerState {
-        profile,
-        rules,
-        proc_cache,
-        ebpf: ebpf_runtime.clone(),
-    });
-    spawn_tcp_accept_loops(listeners, state);
+    // 3. Construct shared lock-free DaemonContext and spawn all servers.
+    let ctx = DaemonContext::new(active_runtime, proc_cache, ebpf_runtime.clone());
+    if let Some(ring_buf) = ring_buf_opt {
+        spawn_ringbuf_consumer(ring_buf, Arc::clone(&ctx));
+    }
+    spawn_tcp_accept_loops(tcp_listeners, Arc::clone(&ctx));
+    spawn_udp_servers(udp_listeners, Arc::clone(&ctx));
+    spawn_dns_servers(dns_listeners, Arc::clone(&ctx));
+    if let Some(bound_ipc) = ipc_listener {
+        spawn_ipc_server(bound_ipc, Arc::clone(&ctx));
+    }
 
     info!("proxifierd is running; press Ctrl+C to stop (Fail-Open auto-detach enabled)");
     shutdown_signal().await;
@@ -111,6 +149,9 @@ async fn main() -> Result<()> {
     info!("shutting down proxifierd...");
     if let Some(rt) = ebpf_runtime {
         rt.disable_interception();
+    }
+    if let Some(path) = ipc_cleanup_path {
+        let _ = std::fs::remove_file(path);
     }
     info!("eBPF links detached cleanly; exiting");
     Ok(())

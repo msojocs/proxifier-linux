@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,7 +8,7 @@ use proxifier_common::PROXIFIER_SO_MARK;
 use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use crate::config::{ProxyAuthConfig, ProxyProtocol, ProxyServerConfig};
@@ -23,16 +23,29 @@ pub enum ProxyError {
     ResolveFailed(String),
     #[error("SOCKS5 protocol error: {0}")]
     Socks5(String),
+    #[error("SOCKS4 protocol error: {0}")]
+    Socks4(String),
     #[error("HTTP CONNECT error: {0}")]
     HttpConnect(String),
     #[error("domain name too long for SOCKS5 ({0} bytes)")]
     DomainTooLong(usize),
+    #[error("UDP proxy error: {0}")]
+    Udp(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAddr {
     Socket(SocketAddr),
     Domain(String, u16),
+}
+
+impl TargetAddr {
+    pub fn port(&self) -> u16 {
+        match self {
+            Self::Socket(a) => a.port(),
+            Self::Domain(_, p) => *p,
+        }
+    }
 }
 
 impl fmt::Display for TargetAddr {
@@ -81,7 +94,6 @@ pub async fn connect_tcp_with_mark(
     }
 
     let std_socket: std::net::TcpStream = sock.into();
-    // Convert via socket2 -> tokio TcpSocket by raw fd on Unix
     #[cfg(unix)]
     let tokio_sock = {
         use std::os::fd::{FromRawFd, IntoRawFd};
@@ -96,6 +108,75 @@ pub async fn connect_tcp_with_mark(
     Ok(stream)
 }
 
+/// Binds a non-blocking UDP socket with `SO_MARK` applied BEFORE any `send_to()`,
+/// preventing daemon outbound DNS & UDP traffic from looping back through eBPF.
+pub fn bind_udp_with_mark(bind_addr: SocketAddr, mark: Option<u32>) -> Result<UdpSocket, ProxyError> {
+    let domain = match bind_addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(m) = mark
+        && let Err(err) = sock.set_mark(m)
+        && err.kind() != std::io::ErrorKind::PermissionDenied
+    {
+        return Err(ProxyError::Io(err));
+    }
+
+    sock.bind(&bind_addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_udp)?)
+}
+
+/// Performs a proxy protocol handshake over an already-established transport stream
+/// (used both for single-hop proxies and multi-hop `Simple` proxy chains).
+pub async fn handshake_over_stream(
+    proxy: &ProxyServerConfig,
+    stream: TcpStream,
+    target: &TargetAddr,
+    handshake_timeout: Duration,
+) -> Result<TcpStream, ProxyError> {
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            let dialer = Socks5Dialer {
+                auth: proxy.auth.clone(),
+            };
+            timeout(handshake_timeout, dialer.handshake(stream, target))
+                .await
+                .map_err(|_| ProxyError::Timeout)?
+        }
+        ProxyProtocol::Socks4 => {
+            let dialer = Socks4Dialer {
+                userid: proxy.auth.as_ref().map(|a| a.username.clone()),
+                socks4a: false,
+            };
+            timeout(handshake_timeout, dialer.handshake(stream, target))
+                .await
+                .map_err(|_| ProxyError::Timeout)?
+        }
+        ProxyProtocol::Socks4a => {
+            let dialer = Socks4Dialer {
+                userid: proxy.auth.as_ref().map(|a| a.username.clone()),
+                socks4a: true,
+            };
+            timeout(handshake_timeout, dialer.handshake(stream, target))
+                .await
+                .map_err(|_| ProxyError::Timeout)?
+        }
+        ProxyProtocol::HttpConnect => {
+            let dialer = HttpConnectDialer {
+                auth: proxy.auth.clone(),
+            };
+            timeout(handshake_timeout, dialer.handshake(stream, target))
+                .await
+                .map_err(|_| ProxyError::Timeout)?
+        }
+    }
+}
+
 /// Connects to a configured proxy server (with anti-loop `SO_MARK`) and performs
 /// the protocol handshake to reach `target`.
 pub async fn dial_via_proxy(
@@ -105,28 +186,10 @@ pub async fn dial_via_proxy(
 ) -> Result<TcpStream, ProxyError> {
     let proxy_addr = resolve_proxy_addr(proxy).await?;
     let stream = connect_tcp_with_mark(proxy_addr, Some(PROXIFIER_SO_MARK), connect_timeout).await?;
-
-    match proxy.protocol {
-        ProxyProtocol::Socks5 => {
-            let dialer = Socks5Dialer {
-                auth: proxy.auth.clone(),
-            };
-            timeout(connect_timeout, dialer.handshake(stream, target))
-                .await
-                .map_err(|_| ProxyError::Timeout)?
-        }
-        ProxyProtocol::HttpConnect => {
-            let dialer = HttpConnectDialer {
-                auth: proxy.auth.clone(),
-            };
-            timeout(connect_timeout, dialer.handshake(stream, target))
-                .await
-                .map_err(|_| ProxyError::Timeout)?
-        }
-    }
+    handshake_over_stream(proxy, stream, target, connect_timeout).await
 }
 
-async fn resolve_proxy_addr(proxy: &ProxyServerConfig) -> Result<SocketAddr, ProxyError> {
+pub async fn resolve_proxy_addr(proxy: &ProxyServerConfig) -> Result<SocketAddr, ProxyError> {
     if let Some(addr) = proxy.socket_addr() {
         return Ok(addr);
     }
@@ -135,20 +198,24 @@ async fn resolve_proxy_addr(proxy: &ProxyServerConfig) -> Result<SocketAddr, Pro
     first.ok_or(ProxyError::ResolveFailed(host_port))
 }
 
+/// Converts a proxy server's configured endpoint into a `TargetAddr` (used as the
+/// intermediate hop target inside a `Simple` proxy chain).
+pub fn proxy_endpoint_target(proxy: &ProxyServerConfig) -> TargetAddr {
+    if let Some(addr) = proxy.socket_addr() {
+        TargetAddr::Socket(addr)
+    } else {
+        TargetAddr::Domain(proxy.address.clone(), proxy.port)
+    }
+}
+
 /// RFC 1928 + RFC 1929 SOCKS5 client dialer.
 #[derive(Debug, Clone)]
 pub struct Socks5Dialer {
     pub auth: Option<ProxyAuthConfig>,
 }
 
-#[async_trait]
-impl ProxyDialer for Socks5Dialer {
-    async fn handshake(
-        &self,
-        mut stream: TcpStream,
-        target: &TargetAddr,
-    ) -> Result<TcpStream, ProxyError> {
-        // 1. Method negotiation
+impl Socks5Dialer {
+    async fn negotiate_auth(&self, stream: &mut TcpStream) -> Result<(), ProxyError> {
         if self.auth.is_some() {
             stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
         } else {
@@ -165,7 +232,7 @@ impl ProxyDialer for Socks5Dialer {
         }
 
         match method_resp[1] {
-            0x00 => {} // No authentication required
+            0x00 => Ok(()),
             0x02 => {
                 let auth = self.auth.as_ref().ok_or_else(|| {
                     ProxyError::Socks5("proxy requires username/password auth".into())
@@ -178,7 +245,7 @@ impl ProxyDialer for Socks5Dialer {
                     ));
                 }
                 let mut req = Vec::with_capacity(3 + u.len() + p.len());
-                req.push(0x01); // RFC 1929 subnegotiation version
+                req.push(0x01);
                 req.push(u.len() as u8);
                 req.extend_from_slice(u);
                 req.push(p.len() as u8);
@@ -190,83 +257,109 @@ impl ProxyDialer for Socks5Dialer {
                 if auth_resp[1] != 0x00 {
                     return Err(ProxyError::Socks5("authentication rejected".into()));
                 }
+                Ok(())
             }
-            0xFF => {
-                return Err(ProxyError::Socks5(
-                    "no acceptable authentication methods".into(),
-                ));
-            }
-            other => {
-                return Err(ProxyError::Socks5(format!(
-                    "unsupported auth method: 0x{other:02x}"
-                )));
-            }
+            0xFF => Err(ProxyError::Socks5(
+                "no acceptable authentication methods".into(),
+            )),
+            other => Err(ProxyError::Socks5(format!(
+                "unsupported auth method: 0x{other:02x}"
+            ))),
         }
+    }
+}
+
+#[async_trait]
+impl ProxyDialer for Socks5Dialer {
+    async fn handshake(
+        &self,
+        mut stream: TcpStream,
+        target: &TargetAddr,
+    ) -> Result<TcpStream, ProxyError> {
+        self.negotiate_auth(&mut stream).await?;
 
         // 2. CONNECT request
         let mut req = Vec::with_capacity(32);
         req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
-        match target {
-            TargetAddr::Socket(SocketAddr::V4(v4)) => {
-                req.push(0x01);
-                req.extend_from_slice(&v4.ip().octets());
-                req.extend_from_slice(&v4.port().to_be_bytes());
-            }
-            TargetAddr::Socket(SocketAddr::V6(v6)) => {
-                req.push(0x04);
-                req.extend_from_slice(&v6.ip().octets());
-                req.extend_from_slice(&v6.port().to_be_bytes());
-            }
-            TargetAddr::Domain(domain, port) => {
-                let bytes = domain.as_bytes();
-                if bytes.len() > 255 {
-                    return Err(ProxyError::DomainTooLong(bytes.len()));
-                }
-                req.push(0x03);
-                req.push(bytes.len() as u8);
-                req.extend_from_slice(bytes);
-                req.extend_from_slice(&port.to_be_bytes());
-            }
-        }
+        encode_socks5_addr(&mut req, target)?;
         stream.write_all(&req).await?;
 
         // 3. CONNECT reply
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).await?;
-        if hdr[0] != 0x05 {
-            return Err(ProxyError::Socks5(format!(
-                "invalid reply version: {}",
-                hdr[0]
-            )));
-        }
-        if hdr[1] != 0x00 {
-            return Err(ProxyError::Socks5(socks5_reply_error(hdr[1]).to_string()));
-        }
-
-        // Consume BND.ADDR + BND.PORT
-        match hdr[3] {
-            0x01 => {
-                let mut skip = [0u8; 6];
-                stream.read_exact(&mut skip).await?;
-            }
-            0x04 => {
-                let mut skip = [0u8; 18];
-                stream.read_exact(&mut skip).await?;
-            }
-            0x03 => {
-                let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await?;
-                let mut skip = vec![0u8; len[0] as usize + 2];
-                stream.read_exact(&mut skip).await?;
-            }
-            atyp => {
-                return Err(ProxyError::Socks5(format!(
-                    "unknown ATYP in reply: 0x{atyp:02x}"
-                )));
-            }
-        }
-
+        let _bnd = read_socks5_reply(&mut stream).await?;
         Ok(stream)
+    }
+}
+
+fn encode_socks5_addr(buf: &mut Vec<u8>, target: &TargetAddr) -> Result<(), ProxyError> {
+    match target {
+        TargetAddr::Socket(SocketAddr::V4(v4)) => {
+            buf.push(0x01);
+            buf.extend_from_slice(&v4.ip().octets());
+            buf.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        TargetAddr::Socket(SocketAddr::V6(v6)) => {
+            buf.push(0x04);
+            buf.extend_from_slice(&v6.ip().octets());
+            buf.extend_from_slice(&v6.port().to_be_bytes());
+        }
+        TargetAddr::Domain(domain, port) => {
+            let bytes = domain.as_bytes();
+            if bytes.len() > 255 {
+                return Err(ProxyError::DomainTooLong(bytes.len()));
+            }
+            buf.push(0x03);
+            buf.push(bytes.len() as u8);
+            buf.extend_from_slice(bytes);
+            buf.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+async fn read_socks5_reply(stream: &mut TcpStream) -> Result<TargetAddr, ProxyError> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        return Err(ProxyError::Socks5(format!(
+            "invalid reply version: {}",
+            hdr[0]
+        )));
+    }
+    if hdr[1] != 0x00 {
+        return Err(ProxyError::Socks5(socks5_reply_error(hdr[1]).to_string()));
+    }
+
+    match hdr[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            stream.read_exact(&mut rest).await?;
+            let ip = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
+            let port = u16::from_be_bytes([rest[4], rest[5]]);
+            Ok(TargetAddr::Socket(SocketAddr::new(IpAddr::V4(ip), port)))
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            stream.read_exact(&mut rest).await?;
+            let mut ip_bytes = [0u8; 16];
+            ip_bytes.copy_from_slice(&rest[0..16]);
+            let port = u16::from_be_bytes([rest[16], rest[17]]);
+            Ok(TargetAddr::Socket(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(ip_bytes)),
+                port,
+            )))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut rest = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut rest).await?;
+            let domain = String::from_utf8_lossy(&rest[..len[0] as usize]).into_owned();
+            let port = u16::from_be_bytes([rest[len[0] as usize], rest[len[0] as usize + 1]]);
+            Ok(TargetAddr::Domain(domain, port))
+        }
+        atyp => Err(ProxyError::Socks5(format!(
+            "unknown ATYP in reply: 0x{atyp:02x}"
+        ))),
     }
 }
 
@@ -281,6 +374,220 @@ fn socks5_reply_error(code: u8) -> &'static str {
         0x07 => "command not supported",
         0x08 => "address type not supported",
         _ => "unknown SOCKS5 error",
+    }
+}
+
+/// Active SOCKS5 UDP ASSOCIATE session (RFC 1928 Section 7).
+/// Keeping `_control_stream` alive preserves the relay binding on the SOCKS5 server.
+pub struct Socks5UdpSession {
+    _control_stream: TcpStream,
+    udp_socket: UdpSocket,
+    relay_addr: SocketAddr,
+}
+
+impl Socks5UdpSession {
+    pub async fn establish(
+        proxy: &ProxyServerConfig,
+        connect_timeout: Duration,
+    ) -> Result<Self, ProxyError> {
+        if proxy.protocol != ProxyProtocol::Socks5 {
+            return Err(ProxyError::Udp(format!(
+                "proxy '{}' protocol {:?} does not support UDP ASSOCIATE (requires SOCKS5)",
+                proxy.id, proxy.protocol
+            )));
+        }
+
+        let proxy_addr = resolve_proxy_addr(proxy).await?;
+        let mut control =
+            connect_tcp_with_mark(proxy_addr, Some(PROXIFIER_SO_MARK), connect_timeout).await?;
+
+        let dialer = Socks5Dialer {
+            auth: proxy.auth.clone(),
+        };
+        timeout(connect_timeout, dialer.negotiate_auth(&mut control))
+            .await
+            .map_err(|_| ProxyError::Timeout)??;
+
+        // Send UDP ASSOCIATE request with 0.0.0.0:0 / [::]:0
+        let mut req = Vec::with_capacity(24);
+        req.extend_from_slice(&[0x05, 0x03, 0x00]); // VER=5, CMD=UDP ASSOCIATE, RSV=0
+        let zero_addr = match proxy_addr {
+            SocketAddr::V4(_) => TargetAddr::Socket(([0, 0, 0, 0], 0).into()),
+            SocketAddr::V6(_) => TargetAddr::Socket((Ipv6Addr::UNSPECIFIED, 0).into()),
+        };
+        encode_socks5_addr(&mut req, &zero_addr)?;
+        control.write_all(&req).await?;
+
+        let bnd = timeout(connect_timeout, read_socks5_reply(&mut control))
+            .await
+            .map_err(|_| ProxyError::Timeout)??;
+
+        let mut relay_addr = match bnd {
+            TargetAddr::Socket(sa) => sa,
+            TargetAddr::Domain(host, port) => {
+                let hp = format!("{host}:{port}");
+                let first = tokio::net::lookup_host(&hp).await?.next();
+                first.ok_or(ProxyError::ResolveFailed(hp))?
+            }
+        };
+        // Per RFC 1928, if server returns 0.0.0.0 or :: as BND.ADDR, substitute proxy IP.
+        if relay_addr.ip().is_unspecified() {
+            relay_addr.set_ip(proxy_addr.ip());
+        }
+
+        let bind_addr: SocketAddr = match relay_addr {
+            SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let udp_socket = bind_udp_with_mark(bind_addr, Some(PROXIFIER_SO_MARK))?;
+        udp_socket.connect(relay_addr).await?;
+
+        Ok(Self {
+            _control_stream: control,
+            udp_socket,
+            relay_addr,
+        })
+    }
+
+    pub fn relay_addr(&self) -> SocketAddr {
+        self.relay_addr
+    }
+
+    pub async fn send_datagram(&self, target: &TargetAddr, payload: &[u8]) -> Result<(), ProxyError> {
+        let pkt = encode_socks5_udp_packet(target, payload)?;
+        self.udp_socket.send(&pkt).await?;
+        Ok(())
+    }
+
+    pub async fn recv_datagram(&self, buf: &mut [u8]) -> Result<(TargetAddr, usize), ProxyError> {
+        let mut raw = vec![0u8; buf.len() + 280];
+        let n = self.udp_socket.recv(&mut raw).await?;
+        let (addr, payload) = decode_socks5_udp_packet(&raw[..n])?;
+        let copy_len = payload.len().min(buf.len());
+        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+        Ok((addr, copy_len))
+    }
+}
+
+/// Encodes an RFC 1928 SOCKS5 UDP relay datagram (`RSV=0, FRAG=0, ATYP, DST.ADDR, DST.PORT, DATA`).
+pub fn encode_socks5_udp_packet(target: &TargetAddr, payload: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    let mut pkt = Vec::with_capacity(32 + payload.len());
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2), FRAG(1)=0
+    encode_socks5_addr(&mut pkt, target)?;
+    pkt.extend_from_slice(payload);
+    Ok(pkt)
+}
+
+/// Decodes an RFC 1928 SOCKS5 UDP relay datagram into `(source_target, payload_slice)`.
+pub fn decode_socks5_udp_packet(pkt: &[u8]) -> Result<(TargetAddr, &[u8]), ProxyError> {
+    if pkt.len() < 4 {
+        return Err(ProxyError::Udp("SOCKS5 UDP packet too short".into()));
+    }
+    if pkt[2] != 0 {
+        return Err(ProxyError::Udp("fragmented SOCKS5 UDP not supported".into()));
+    }
+    match pkt[3] {
+        0x01 => {
+            if pkt.len() < 10 {
+                return Err(ProxyError::Udp("truncated IPv4 SOCKS5 UDP header".into()));
+            }
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            Ok((
+                TargetAddr::Socket(SocketAddr::new(IpAddr::V4(ip), port)),
+                &pkt[10..],
+            ))
+        }
+        0x04 => {
+            if pkt.len() < 22 {
+                return Err(ProxyError::Udp("truncated IPv6 SOCKS5 UDP header".into()));
+            }
+            let mut ip_bytes = [0u8; 16];
+            ip_bytes.copy_from_slice(&pkt[4..20]);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            Ok((
+                TargetAddr::Socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port)),
+                &pkt[22..],
+            ))
+        }
+        0x03 => {
+            if pkt.len() < 5 {
+                return Err(ProxyError::Udp("truncated domain SOCKS5 UDP header".into()));
+            }
+            let dlen = pkt[4] as usize;
+            if pkt.len() < 5 + dlen + 2 {
+                return Err(ProxyError::Udp("truncated domain in SOCKS5 UDP".into()));
+            }
+            let domain = String::from_utf8_lossy(&pkt[5..5 + dlen]).into_owned();
+            let port = u16::from_be_bytes([pkt[5 + dlen], pkt[6 + dlen]]);
+            Ok((TargetAddr::Domain(domain, port), &pkt[7 + dlen..]))
+        }
+        atyp => Err(ProxyError::Udp(format!(
+            "unsupported ATYP 0x{atyp:02x} in SOCKS5 UDP packet"
+        ))),
+    }
+}
+
+/// SOCKS4 / SOCKS4A client dialer.
+#[derive(Debug, Clone)]
+pub struct Socks4Dialer {
+    pub userid: Option<String>,
+    pub socks4a: bool,
+}
+
+#[async_trait]
+impl ProxyDialer for Socks4Dialer {
+    async fn handshake(
+        &self,
+        mut stream: TcpStream,
+        target: &TargetAddr,
+    ) -> Result<TcpStream, ProxyError> {
+        let mut req = Vec::with_capacity(64);
+        req.push(0x04); // VN=4
+        req.push(0x01); // CD=CONNECT
+
+        let mut socks4a_domain: Option<&str> = None;
+        match target {
+            TargetAddr::Socket(SocketAddr::V4(v4)) => {
+                req.extend_from_slice(&v4.port().to_be_bytes());
+                req.extend_from_slice(&v4.ip().octets());
+            }
+            TargetAddr::Socket(SocketAddr::V6(_)) => {
+                return Err(ProxyError::Socks4("SOCKS4 does not support IPv6".into()));
+            }
+            TargetAddr::Domain(domain, port) => {
+                if !self.socks4a {
+                    return Err(ProxyError::Socks4(
+                        "SOCKS4 requires IPv4 address (use socks4a for domains)".into(),
+                    ));
+                }
+                req.extend_from_slice(&port.to_be_bytes());
+                req.extend_from_slice(&[0, 0, 0, 1]); // SOCKS4A sentinel IP 0.0.0.1
+                socks4a_domain = Some(domain.as_str());
+            }
+        }
+
+        if let Some(ref uid) = self.userid {
+            req.extend_from_slice(uid.as_bytes());
+        }
+        req.push(0x00);
+
+        if let Some(dom) = socks4a_domain {
+            req.extend_from_slice(dom.as_bytes());
+            req.push(0x00);
+        }
+
+        stream.write_all(&req).await?;
+
+        let mut resp = [0u8; 8];
+        stream.read_exact(&mut resp).await?;
+        if resp[1] != 0x5A {
+            return Err(ProxyError::Socks4(format!(
+                "SOCKS4 request rejected (code 0x{:02x})",
+                resp[1]
+            )));
+        }
+        Ok(stream)
     }
 }
 
@@ -332,7 +639,6 @@ impl ProxyDialer for HttpConnectDialer {
                 ProxyError::HttpConnect(format!("malformed status line: {}", status_line.trim()))
             })?;
 
-        // Drain remaining response headers until blank line.
         let mut line = String::new();
         let mut header_count = 0usize;
         loop {
@@ -359,8 +665,6 @@ impl ProxyDialer for HttpConnectDialer {
             )));
         }
 
-        // Note: HTTP CONNECT tunnel does not allow pipelined bytes before 200 OK,
-        // so buffer should normally be empty.
         Ok(reader.into_inner())
     }
 }
@@ -369,11 +673,11 @@ impl ProxyDialer for HttpConnectDialer {
 pub fn decode_ebpf_addr(family: u8, ip_bytes: [u8; 16], port: u16) -> Option<SocketAddr> {
     match family {
         proxifier_common::AF_INET => {
-            let ip = std::net::Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
+            let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
             Some(SocketAddr::new(IpAddr::V4(ip), port))
         }
         proxifier_common::AF_INET6 => {
-            let ip = std::net::Ipv6Addr::from(ip_bytes);
+            let ip = Ipv6Addr::from(ip_bytes);
             if let Some(v4) = ip.to_ipv4_mapped() {
                 Some(SocketAddr::new(IpAddr::V4(v4), port))
             } else {
@@ -399,10 +703,8 @@ mod tests {
             let mut greeting = [0u8; 4];
             s.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
-            // Select user/pass auth
             s.write_all(&[0x05, 0x02]).await.unwrap();
 
-            // Read RFC 1929 auth
             let mut hdr = [0u8; 2];
             s.read_exact(&mut hdr).await.unwrap();
             let mut user = vec![0u8; hdr[1] as usize];
@@ -415,19 +717,16 @@ mod tests {
             assert_eq!(pass, b"secret");
             s.write_all(&[0x01, 0x00]).await.unwrap();
 
-            // Read CONNECT request (IPv4)
             let mut req = [0u8; 10];
             s.read_exact(&mut req).await.unwrap();
             assert_eq!(&req[0..4], &[0x05, 0x01, 0x00, 0x01]);
             assert_eq!(&req[4..8], &[93, 184, 216, 34]);
             assert_eq!(u16::from_be_bytes([req[8], req[9]]), 443);
 
-            // Reply success
             s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
 
-            // Echo payload
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
             s.write_all(&buf).await.unwrap();
@@ -453,6 +752,91 @@ mod tests {
         let mut resp = [0u8; 4];
         client.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"ping");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks4a_handshake_with_domain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(buf[0], 0x04);
+            assert_eq!(buf[1], 0x01);
+            assert_eq!(&buf[4..8], &[0, 0, 0, 1]);
+            assert!(buf[..n].windows(11).any(|w| w == b"example.com"));
+            s.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        });
+
+        let proxy_cfg = ProxyServerConfig {
+            id: "test-s4a".into(),
+            protocol: ProxyProtocol::Socks4a,
+            address: proxy_addr.ip().to_string(),
+            port: proxy_addr.port(),
+            auth: None,
+            label: None,
+        };
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        let _stream = dial_via_proxy(&proxy_cfg, &target, Duration::from_secs(5))
+            .await
+            .unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_roundtrip() {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let udp_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_relay_addr = udp_relay.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut s, _) = tcp_listener.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[1], 0x03); // UDP ASSOCIATE
+
+            let mut reply = vec![0x05, 0x00, 0x00, 0x01];
+            reply.extend_from_slice(&[127, 0, 0, 1]);
+            reply.extend_from_slice(&udp_relay_addr.port().to_be_bytes());
+            s.write_all(&reply).await.unwrap();
+
+            // Echo one SOCKS5 UDP datagram back
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp_relay.recv_from(&mut buf).await.unwrap();
+            let (dst, payload) = decode_socks5_udp_packet(&buf[..n]).unwrap();
+            assert_eq!(dst, TargetAddr::Domain("quic.example.com".into(), 443));
+            assert_eq!(payload, b"udp-hi");
+            let resp = encode_socks5_udp_packet(&dst, b"udp-ok").unwrap();
+            udp_relay.send_to(&resp, peer).await.unwrap();
+        });
+
+        let proxy_cfg = ProxyServerConfig {
+            id: "s5-udp".into(),
+            protocol: ProxyProtocol::Socks5,
+            address: tcp_addr.ip().to_string(),
+            port: tcp_addr.port(),
+            auth: None,
+            label: None,
+        };
+
+        let sess = Socks5UdpSession::establish(&proxy_cfg, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let target = TargetAddr::Domain("quic.example.com".into(), 443);
+        sess.send_datagram(&target, b"udp-hi").await.unwrap();
+        let mut out = [0u8; 64];
+        let (from, len) = sess.recv_datagram(&mut out).await.unwrap();
+        assert_eq!(from, target);
+        assert_eq!(&out[..len], b"udp-ok");
 
         server_task.await.unwrap();
     }

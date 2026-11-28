@@ -1,12 +1,32 @@
-name = "Default Phase 1 Profile"
+name = "Default Phase 2 Profile"
 
 [daemon]
 listen_port_v4 = 10888
 listen_port_v6 = 10889
+udp_listen_port_v4 = 10890
+udp_listen_port_v6 = 10891
+dns_listen_port_v4 = 10853
+dns_listen_port_v6 = 10854
+ipc_socket_path = "/run/proxifier/daemon.sock"
 cgroup_path = "/sys/fs/cgroup"
+intercept_udp = true
+sniff_tls_sni = true
+sniff_http_host = true
 track_direct_stats = true
 stats_report_interval_ms = 1000
 connect_timeout_secs = 10
+
+[dns]
+enabled = true
+# Modes: "proxy" (Fake-IP), "local" (upstream DNS + reverse IP cache), "auto" (fallback to Fake-IP if local DNS fails)
+mode = "auto"
+fake_ip_v4_cidr = "198.18.0.0/15"
+fake_ip_v6_cidr = "fc00:dead::/48"
+fake_ip_ttl_secs = 15
+upstream_servers = ["1.1.1.1:53", "8.8.8.8:53"]
+exclusion_list = ["localhost", "*.local", "*.lan", "*.localdomain"]
+exclude_simple_hostnames = true
+auto_check_interval_secs = 30
 
 [[proxies]]
 id = "local-socks5"
@@ -27,17 +47,54 @@ address = "127.0.0.1"
 port = 8080
 label = "Corporate HTTP CONNECT"
 
+# Example chains: "simple" (multi-hop), "redundancy" (failover), "load_balancing" (weighted RR)
+[[chains]]
+id = "failover-main"
+label = "Primary SOCKS5 with HTTP Failover"
+chain_type = "redundancy"
+connect_timeout_secs = 5
+recheck_interval_secs = 30
+fallback_direct = false
+members = [
+    { proxy_id = "local-socks5", enabled = true },
+    { proxy_id = "corp-http", enabled = true },
+]
+
+[[chains]]
+id = "double-hop"
+label = "SOCKS5 -> Corporate HTTP"
+chain_type = "simple"
+members = [
+    { proxy_id = "local-socks5", enabled = true },
+    { proxy_id = "corp-http", enabled = true },
+]
+
 # Leading pure-CIDR Direct/Block rules are automatically offloaded to kernel eBPF LpmTrie!
 [[rules]]
 name = "Private LAN Direct"
 target_hosts = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 action = { type = "direct" }
 
-# Application-specific rules (matched by basename, full path, or glob wildcard)
+# Application-specific TCP rule using failover chain
 [[rules]]
-name = "Curl via Local SOCKS5"
+name = "Curl via Failover Chain"
 applications = ["curl", "/usr/bin/curl"]
 target_ports = ["80", "443"]
+protocols = ["tcp"]
+action = { type = "chain", chain_id = "failover-main" }
+
+# Domain rule matched via Fake-IP, local DNS cache, or TLS SNI / HTTP Host sniffing
+[[rules]]
+name = "GitHub via Local SOCKS5"
+target_hosts = ["github.com", "*.github.com"]
+action = { type = "proxy", proxy_id = "local-socks5" }
+
+# UDP rule (e.g. QUIC / HTTP3) routed via SOCKS5 UDP ASSOCIATE
+[[rules]]
+name = "Chrome QUIC via SOCKS5 UDP"
+applications = ["chrome", "chromium"]
+target_ports = ["443"]
+protocols = ["udp"]
 action = { type = "proxy", proxy_id = "local-socks5" }
 
 [[rules]]

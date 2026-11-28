@@ -1,0 +1,185 @@
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use proxifier_core::config::ProfileConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tracing::{debug, info, warn};
+
+use crate::state::DaemonContext;
+
+pub struct BoundDnsListeners {
+    pub udp_v4: Option<Arc<UdpSocket>>,
+    pub udp_v6: Option<Arc<UdpSocket>>,
+    pub tcp_v4: Option<TcpListener>,
+    pub tcp_v6: Option<TcpListener>,
+}
+
+pub async fn bind_dns_listeners(profile: &ProfileConfig) -> Result<BoundDnsListeners> {
+    if !profile.dns.enabled {
+        return Ok(BoundDnsListeners {
+            udp_v4: None,
+            udp_v6: None,
+            tcp_v4: None,
+            tcp_v6: None,
+        });
+    }
+
+    let udp_v4 = if profile.daemon.dns_listen_port_v4 != 0 {
+        let addr: SocketAddr = ([127, 0, 0, 1], profile.daemon.dns_listen_port_v4).into();
+        let sock = UdpSocket::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind IPv4 DNS UDP listener on {addr}"))?;
+        info!(addr = %addr, "built-in DNS UDP listener bound (IPv4)");
+        Some(Arc::new(sock))
+    } else {
+        None
+    };
+
+    let tcp_v4 = if profile.daemon.dns_listen_port_v4 != 0 {
+        let addr: SocketAddr = ([127, 0, 0, 1], profile.daemon.dns_listen_port_v4).into();
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind IPv4 DNS TCP listener on {addr}"))?;
+        info!(addr = %addr, "built-in DNS TCP listener bound (IPv4)");
+        Some(listener)
+    } else {
+        None
+    };
+
+    let udp_v6 = if profile.daemon.dns_listen_port_v6 != 0 {
+        let addr: SocketAddr = (Ipv6Addr::LOCALHOST, profile.daemon.dns_listen_port_v6).into();
+        match UdpSocket::bind(addr).await {
+            Ok(sock) => {
+                info!(addr = %addr, "built-in DNS UDP listener bound (IPv6)");
+                Some(Arc::new(sock))
+            }
+            Err(err) => {
+                warn!(addr = %addr, "IPv6 DNS UDP listener unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let tcp_v6 = if profile.daemon.dns_listen_port_v6 != 0 {
+        let addr: SocketAddr = (Ipv6Addr::LOCALHOST, profile.daemon.dns_listen_port_v6).into();
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                info!(addr = %addr, "built-in DNS TCP listener bound (IPv6)");
+                Some(listener)
+            }
+            Err(err) => {
+                warn!(addr = %addr, "IPv6 DNS TCP listener unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(BoundDnsListeners {
+        udp_v4,
+        udp_v6,
+        tcp_v4,
+        tcp_v6,
+    })
+}
+
+pub fn spawn_dns_servers(listeners: BoundDnsListeners, ctx: Arc<DaemonContext>) {
+    if let Some(sock) = listeners.udp_v4 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            udp_dns_loop(sock, c).await;
+        });
+    }
+    if let Some(sock) = listeners.udp_v6 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            udp_dns_loop(sock, c).await;
+        });
+    }
+    if let Some(listener) = listeners.tcp_v4 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            tcp_dns_loop(listener, c).await;
+        });
+    }
+    if let Some(listener) = listeners.tcp_v6 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            tcp_dns_loop(listener, c).await;
+        });
+    }
+}
+
+async fn udp_dns_loop(sock: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, peer)) => {
+                let query = buf[..n].to_vec();
+                let sock_clone = Arc::clone(&sock);
+                let ctx_clone = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    let dns = Arc::clone(&ctx_clone.active.load().dns);
+                    match dns.handle_query(&query).await {
+                        Ok(resp) => {
+                            let _ = sock_clone.send_to(&resp, peer).await;
+                        }
+                        Err(err) => {
+                            debug!(peer = %peer, "UDP DNS query error: {err}");
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                warn!("UDP DNS recv_from error: {err}");
+            }
+        }
+    }
+}
+
+async fn tcp_dns_loop(listener: TcpListener, ctx: Arc<DaemonContext>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let ctx_clone = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_tcp_dns(stream, ctx_clone).await {
+                        debug!(peer = %peer, "TCP DNS session ended: {err}");
+                    }
+                });
+            }
+            Err(err) => {
+                warn!("TCP DNS accept error: {err}");
+            }
+        }
+    }
+}
+
+async fn handle_tcp_dns(mut stream: TcpStream, ctx: Arc<DaemonContext>) -> Result<()> {
+    // RFC 1035 Section 4.2.2: TCP DNS messages are prefixed with a 2-byte length.
+    loop {
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).await.is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > 65535 {
+            break;
+        }
+        let mut query = vec![0u8; len];
+        stream.read_exact(&mut query).await?;
+
+        let dns = Arc::clone(&ctx.active.load().dns);
+        if let Ok(resp) = dns.handle_query(&query).await {
+            let resp_len = (resp.len() as u16).to_be_bytes();
+            stream.write_all(&resp_len).await?;
+            stream.write_all(&resp).await?;
+        }
+    }
+    Ok(())
+}

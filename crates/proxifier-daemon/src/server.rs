@@ -1,26 +1,21 @@
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use proxifier_common::PROXIFIER_SO_MARK;
-use proxifier_core::config::{ProfileConfig, RuleAction};
+use proxifier_core::config::{ProfileConfig, RuleAction, RuleProtocol};
 use proxifier_core::proxy::{
     connect_tcp_with_mark, decode_ebpf_addr, dial_via_proxy, TargetAddr,
 };
-use proxifier_core::rules::{CompiledRuleSet, MatchContext};
+use proxifier_core::rules::MatchContext;
+use proxifier_core::sniff::peek_stream_hostname;
+use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::ebpf::EbpfRuntime;
-use crate::proc_cache::ProcCache;
-
-pub struct ProxyServerState {
-    pub profile: ProfileConfig,
-    pub rules: CompiledRuleSet,
-    pub proc_cache: Arc<ProcCache>,
-    pub ebpf: Option<Arc<EbpfRuntime>>,
-}
+use crate::state::{now_ms, DaemonContext};
 
 pub struct BoundListeners {
     pub v4: TcpListener,
@@ -35,8 +30,7 @@ pub async fn bind_tcp_listeners(profile: &ProfileConfig) -> Result<BoundListener
     info!(addr = %v4_addr, "TCP transparent listener bound (IPv4)");
 
     let v6 = if profile.daemon.listen_port_v6 != 0 {
-        let v6_addr: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, profile.daemon.listen_port_v6)
-            .into();
+        let v6_addr: SocketAddr = (Ipv6Addr::LOCALHOST, profile.daemon.listen_port_v6).into();
         match TcpListener::bind(v6_addr).await {
             Ok(listener) => {
                 info!(addr = %v6_addr, "TCP transparent listener bound (IPv6)");
@@ -54,26 +48,26 @@ pub async fn bind_tcp_listeners(profile: &ProfileConfig) -> Result<BoundListener
     Ok(BoundListeners { v4, v6 })
 }
 
-pub fn spawn_tcp_accept_loops(listeners: BoundListeners, state: Arc<ProxyServerState>) {
-    let state_v4 = Arc::clone(&state);
+pub fn spawn_tcp_accept_loops(listeners: BoundListeners, ctx: Arc<DaemonContext>) {
+    let ctx_v4 = Arc::clone(&ctx);
     tokio::spawn(async move {
-        accept_loop(listeners.v4, state_v4).await;
+        accept_loop(listeners.v4, ctx_v4).await;
     });
 
     if let Some(v6_listener) = listeners.v6 {
         tokio::spawn(async move {
-            accept_loop(v6_listener, state).await;
+            accept_loop(v6_listener, ctx).await;
         });
     }
 }
 
-async fn accept_loop(listener: TcpListener, state: Arc<ProxyServerState>) {
+async fn accept_loop(listener: TcpListener, ctx: Arc<DaemonContext>) {
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
-                let st = Arc::clone(&state);
+                let c = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, peer_addr, st).await {
+                    if let Err(err) = handle_connection(stream, peer_addr, c).await {
                         debug!(peer = %peer_addr, "connection ended with error: {err:#}");
                     }
                 });
@@ -89,11 +83,11 @@ async fn accept_loop(listener: TcpListener, state: Arc<ProxyServerState>) {
 async fn handle_connection(
     mut client: TcpStream,
     peer_addr: SocketAddr,
-    state: Arc<ProxyServerState>,
+    ctx: Arc<DaemonContext>,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
 
-    let Some(ebpf) = state.ebpf.as_ref() else {
+    let Some(ebpf) = ctx.ebpf.as_ref() else {
         warn!(peer = %peer_addr, "received connection in --dry-run mode without eBPF metadata; dropping");
         return Ok(());
     };
@@ -108,80 +102,203 @@ async fn handle_connection(
         return Ok(());
     };
 
-    let proc_info = state.proc_cache.resolve(meta.pid, &meta.comm);
-    let rule_match = state.rules.evaluate(&MatchContext {
+    let rt = ctx.active.load();
+    let proc_info = ctx.proc_cache.resolve(meta.pid, &meta.comm);
+
+    // 1. Reverse-resolve Fake-IP or cached local DNS domain.
+    let mut resolved_domain = rt.dns.resolve_ip_to_domain(orig_dst.ip());
+    let mut is_fake_ip = resolved_domain.as_ref().is_some_and(|(_, f)| *f);
+
+    // 2. Fallback: zero-consumption TLS SNI / HTTP Host peek when no hostname is known.
+    if resolved_domain.is_none()
+        && (rt.profile.daemon.sniff_tls_sni || rt.profile.daemon.sniff_http_host)
+        && let Some(sniffed) = peek_stream_hostname(
+            &client,
+            Duration::from_millis(250),
+            rt.profile.daemon.sniff_tls_sni,
+            rt.profile.daemon.sniff_http_host,
+        )
+        .await
+    {
+        debug!(
+            dst = %orig_dst,
+            proto = ?sniffed.protocol,
+            host = %sniffed.hostname,
+            "sniffed hostname from initial payload"
+        );
+        resolved_domain = Some((sniffed.hostname, false));
+        is_fake_ip = false;
+    }
+
+    let dst_host_owned = resolved_domain.map(|(d, _)| d);
+    let rule_match = rt.rules.evaluate(&MatchContext {
         app_name: proc_info.display_name(),
         exe_path: proc_info.exe_path.as_deref(),
         dst_ip: orig_dst.ip(),
-        dst_host: None,
+        dst_host: dst_host_owned.as_deref(),
         dst_port: orig_dst.port(),
+        protocol: RuleProtocol::Tcp,
     });
 
-    let connect_timeout = Duration::from_secs(state.profile.daemon.connect_timeout_secs);
+    let connect_timeout = Duration::from_secs(rt.profile.daemon.connect_timeout_secs);
+    let conn_id = ctx.connections.alloc_id();
 
-    match &rule_match.action {
-        RuleAction::Block => {
-            info!(
-                app = proc_info.display_name(),
-                exe = ?proc_info.exe_path,
-                pid = meta.pid,
-                dst = %orig_dst,
-                rule = %rule_match.rule_name,
-                action = "BLOCK",
-                "connection blocked"
-            );
-            Ok(())
-        }
+    // When routing through a proxy/chain, pass the domain name when available so the
+    // proxy resolves DNS remotely (mandatory for Fake-IP targets).
+    let proxy_target = match &dst_host_owned {
+        Some(host) => TargetAddr::Domain(host.clone(), orig_dst.port()),
+        None => TargetAddr::Socket(orig_dst),
+    };
+
+    if matches!(rule_match.action, RuleAction::Block) {
+        let snap = ConnectionSnapshot {
+            conn_id,
+            pid: meta.pid,
+            app_name: proc_info.display_name().to_string(),
+            exe_path: proc_info.exe_path.clone(),
+            protocol: RuleProtocol::Tcp,
+            dst_ip: orig_dst.ip().to_string(),
+            dst_host: dst_host_owned,
+            dst_port: orig_dst.port(),
+            rule_name: rule_match.rule_name.clone(),
+            via: "Blocked".into(),
+            status: ConnectionStatus::Blocked,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            started_at_ms: now_ms(),
+            kernel_fast_path: false,
+        };
+        ctx.connections.record_immediate(snap.clone());
+        ctx.emit(DaemonEvent::ConnectionOpened(snap));
+        info!(
+            app = proc_info.display_name(),
+            pid = meta.pid,
+            dst = %orig_dst,
+            rule = %rule_match.rule_name,
+            action = "BLOCK",
+            "connection blocked"
+        );
+        return Ok(());
+    }
+
+    // Dial upstream according to rule action.
+    let dial_res: Result<(TcpStream, String)> = match &rule_match.action {
         RuleAction::Direct => {
-            info!(
-                app = proc_info.display_name(),
-                pid = meta.pid,
-                dst = %orig_dst,
-                rule = %rule_match.rule_name,
-                action = "DIRECT",
-                "opening direct connection"
-            );
-            let mut upstream =
-                connect_tcp_with_mark(orig_dst, Some(PROXIFIER_SO_MARK), connect_timeout).await?;
-            let (tx, rx) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-            info!(
-                app = proc_info.display_name(),
-                pid = meta.pid,
-                dst = %orig_dst,
-                tx_bytes = tx,
-                rx_bytes = rx,
-                action = "DIRECT",
-                "connection closed"
-            );
-            Ok(())
+            // If target was a Fake-IP but rule chose Direct, resolve real IP via local DNS.
+            let direct_addr = if is_fake_ip {
+                let host = dst_host_owned
+                    .as_deref()
+                    .context("Fake-IP target missing domain mapping")?;
+                let hp = format!("{host}:{}", orig_dst.port());
+                tokio::net::lookup_host(&hp)
+                    .await
+                    .with_context(|| format!("failed to resolve Direct target {hp}"))?
+                    .next()
+                    .with_context(|| format!("no IP resolved for Direct target {hp}"))?
+            } else {
+                orig_dst
+            };
+            let s = connect_tcp_with_mark(direct_addr, Some(PROXIFIER_SO_MARK), connect_timeout)
+                .await?;
+            Ok((s, "Direct".to_string()))
         }
         RuleAction::Proxy { proxy_id } => {
-            let proxy_cfg = state
+            let proxy_cfg = rt
                 .profile
                 .find_proxy(proxy_id)
                 .with_context(|| format!("proxy '{proxy_id}' not found in active profile"))?;
-            info!(
-                app = proc_info.display_name(),
-                pid = meta.pid,
-                dst = %orig_dst,
-                rule = %rule_match.rule_name,
-                proxy = %proxy_cfg.id,
-                protocol = ?proxy_cfg.protocol,
-                "opening proxied connection"
-            );
-            let target = TargetAddr::Socket(orig_dst);
-            let mut upstream = dial_via_proxy(proxy_cfg, &target, connect_timeout).await?;
-            let (tx, rx) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-            info!(
-                app = proc_info.display_name(),
-                pid = meta.pid,
-                dst = %orig_dst,
-                proxy = %proxy_cfg.id,
-                tx_bytes = tx,
-                rx_bytes = rx,
-                "proxied connection closed"
-            );
-            Ok(())
+            let s = dial_via_proxy(proxy_cfg, &proxy_target, connect_timeout).await?;
+            Ok((s, proxy_cfg.id.clone()))
         }
-    }
+        RuleAction::Chain { chain_id } => {
+            let direct_fallback = (!is_fake_ip).then_some(orig_dst);
+            let outcome = rt
+                .chains
+                .dial_chain(chain_id, &proxy_target, direct_fallback)
+                .await?;
+            Ok((outcome.stream, outcome.via))
+        }
+        RuleAction::Block => unreachable!(),
+    };
+
+    let (mut upstream, via) = match dial_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let snap = ConnectionSnapshot {
+                conn_id,
+                pid: meta.pid,
+                app_name: proc_info.display_name().to_string(),
+                exe_path: proc_info.exe_path.clone(),
+                protocol: RuleProtocol::Tcp,
+                dst_ip: orig_dst.ip().to_string(),
+                dst_host: dst_host_owned,
+                dst_port: orig_dst.port(),
+                rule_name: rule_match.rule_name,
+                via: format!("Error: {err}"),
+                status: ConnectionStatus::Error,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                started_at_ms: now_ms(),
+                kernel_fast_path: false,
+            };
+            ctx.connections.record_immediate(snap.clone());
+            ctx.emit(DaemonEvent::ConnectionOpened(snap));
+            return Err(err);
+        }
+    };
+
+    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let snap = ConnectionSnapshot {
+        conn_id,
+        pid: meta.pid,
+        app_name: proc_info.display_name().to_string(),
+        exe_path: proc_info.exe_path.clone(),
+        protocol: RuleProtocol::Tcp,
+        dst_ip: orig_dst.ip().to_string(),
+        dst_host: dst_host_owned.clone(),
+        dst_port: orig_dst.port(),
+        rule_name: rule_match.rule_name.clone(),
+        via: via.clone(),
+        status: ConnectionStatus::Active,
+        tx_bytes: 0,
+        rx_bytes: 0,
+        started_at_ms: now_ms(),
+        kernel_fast_path: false,
+    };
+    ctx.connections
+        .register_active(snap.clone(), Some(kill_tx), None);
+    ctx.emit(DaemonEvent::ConnectionOpened(snap));
+
+    info!(
+        conn_id,
+        app = proc_info.display_name(),
+        pid = meta.pid,
+        target = %proxy_target,
+        rule = %rule_match.rule_name,
+        via = %via,
+        "TCP connection established"
+    );
+
+    let (tx, rx, status) = tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+            match res {
+                Ok((tx, rx)) => (tx, rx, ConnectionStatus::Closed),
+                Err(_) => (0, 0, ConnectionStatus::Error),
+            }
+        }
+        _ = kill_rx => {
+            info!(conn_id, "connection forcibly killed via IPC");
+            (0, 0, ConnectionStatus::Closed)
+        }
+    };
+
+    ctx.connections.close_by_id(conn_id, tx, rx, status);
+    ctx.emit(DaemonEvent::ConnectionClosed {
+        conn_id,
+        tx_bytes: tx,
+        rx_bytes: rx,
+        status,
+    });
+    debug!(conn_id, tx_bytes = tx, rx_bytes = rx, status = ?status, "TCP connection closed");
+    Ok(())
 }

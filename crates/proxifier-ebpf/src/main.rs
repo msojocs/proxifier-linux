@@ -22,10 +22,11 @@ use aya_ebpf::{
 use proxifier_common::{
     ConnMeta, DirectSocketStats, EndpointKeyV4, EndpointKeyV6, FastAction, GlobalConfig,
     KernelEvent, TupleKey, AF_INET, AF_INET6, EVENT_BLOCKED, EVENT_DIRECT_CLOSE,
-    EVENT_DIRECT_OPEN, EVENT_DIRECT_STATS, IPPROTO_TCP, SO_PROXIFIER_META,
+    EVENT_DIRECT_OPEN, EVENT_DIRECT_STATS, IPPROTO_TCP, IPPROTO_UDP, SO_PROXIFIER_META,
 };
 
 const SOL_IP: i32 = 0;
+const DNS_PORT: u16 = 53;
 
 /// Global configuration at index 0.
 #[map]
@@ -55,12 +56,12 @@ static PROXY_ENDPOINTS_V4: HashMap<EndpointKeyV4, u8> = HashMap::with_max_entrie
 #[map]
 static PROXY_ENDPOINTS_V6: HashMap<EndpointKeyV6, u8> = HashMap::with_max_entries(256, 0);
 
-/// Socket cookie -> original destination & process metadata for redirected connections.
+/// Socket cookie -> original destination & process metadata for redirected TCP & UDP sockets.
 #[map]
 static SOCK_COOKIE_META: LruHashMap<u64, ConnMeta> = LruHashMap::with_max_entries(65536, 0);
 
 /// `(local_ip, local_port, family, proto)` -> `ConnMeta` populated at `sock_ops`
-/// `ACTIVE_ESTABLISHED` and queried by `proxifierd` (via `getsockopt` or map lookup).
+/// `ACTIVE_ESTABLISHED` (TCP) or `sendmsg`/`connect` (UDP) and queried by `proxifierd`.
 #[map]
 static TUPLE_TO_META: LruHashMap<TupleKey, ConnMeta> = LruHashMap::with_max_entries(65536, 0);
 
@@ -89,8 +90,12 @@ fn is_loopback_v4(ip_be: u32) -> bool {
 }
 
 #[inline(always)]
+fn is_systemd_resolved_stub(ip_be: u32) -> bool {
+    ip_be == u32::from_ne_bytes([127, 0, 0, 53])
+}
+
+#[inline(always)]
 fn is_loopback_v6(ip6: [u32; 4]) -> bool {
-    // ::1 in network byte order is [0, 0, 0, 1u32.to_be()]
     let is_v6_loopback = ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 1u32.to_be();
     let is_unspec = ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 0;
     is_v6_loopback || is_unspec
@@ -116,6 +121,16 @@ fn ip6_words_to_bytes(ip6: [u32; 4]) -> [u8; 16] {
 }
 
 #[inline(always)]
+fn bytes_to_ip6_words(b: [u8; 16]) -> [u32; 4] {
+    [
+        u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_ne_bytes([b[4], b[5], b[6], b[7]]),
+        u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+        u32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
+    ]
+}
+
+#[inline(always)]
 fn emit_event(event: KernelEvent) {
     if let Some(mut entry) = EVENTS.reserve::<KernelEvent>(0) {
         entry.write(event);
@@ -128,15 +143,10 @@ fn current_comm() -> [u8; 16] {
     bpf_get_current_comm().unwrap_or([0u8; 16])
 }
 
-#[cgroup_sock_addr(connect4)]
-pub fn connect4(ctx: SockAddrContext) -> i32 {
-    match try_connect4(ctx) {
-        Ok(ret) => ret,
-        Err(_) => 1, // Fail-open on internal helper errors
-    }
-}
-
-fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
+/// Shared IPv4 socket address redirection logic for `connect4` (TCP & connected UDP)
+/// and `sendmsg4` (unconnected UDP).
+#[inline(always)]
+fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i64> {
     let Some(cfg) = load_config() else {
         return Ok(1);
     };
@@ -145,8 +155,8 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
     }
 
     let sa = unsafe { &mut *ctx.sock_addr };
-    // Phase 1 focuses on TCP; UDP passthrough until Phase 2.
-    if sa.protocol != IPPROTO_TCP as u32 {
+    let proto = sa.protocol as u8;
+    if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
         return Ok(1);
     }
 
@@ -155,7 +165,6 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
         return Ok(1);
     }
 
-    // Check socket SO_MARK exemption (anti-loop for proxifierd outbound sockets).
     let sk = unsafe { sa.__bindgen_anon_1.sk };
     if !sk.is_null() {
         let mark = unsafe { (*sk).mark };
@@ -165,10 +174,60 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
     }
 
     let orig_ip_be = sa.user_ip4;
-    let orig_port_be = sa.user_port as u16;
-    let orig_port = u16::from_be(orig_port_be);
+    let orig_port = u16::from_be(sa.user_port as u16);
+
+    // DNS interception: catch outbound :53 AND systemd-resolved stub 127.0.0.53:53
+    // before the generic loopback bypass so we preserve application PID attribution!
+    let is_dns_target = orig_port == DNS_PORT && cfg.intercept_dns != 0 && cfg.dns_port_v4 != 0;
+    if is_dns_target && (!is_loopback_v4(orig_ip_be) || is_systemd_resolved_stub(orig_ip_be)) {
+        let uid = bpf_get_current_uid_gid() as u32;
+        let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+        let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+        let comm = current_comm();
+        let mut orig_ip = [0u8; 16];
+        orig_ip[0..4].copy_from_slice(&orig_ip_be.to_ne_bytes());
+
+        if cookie != 0 {
+            let meta = ConnMeta {
+                sock_cookie: cookie,
+                cgroup_id,
+                pid,
+                uid,
+                orig_ip,
+                orig_port,
+                family: AF_INET,
+                proto,
+                comm,
+                _pad: 0,
+            };
+            let _ = SOCK_COOKIE_META.insert(&cookie, &meta, 0);
+            if proto == IPPROTO_UDP && !sk.is_null() {
+                let src_port = unsafe { (*sk).src_port } as u16;
+                if src_port != 0 {
+                    let mut local_ip = [0u8; 16];
+                    local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    let key = TupleKey {
+                        local_ip,
+                        local_port: src_port,
+                        family: AF_INET,
+                        proto: IPPROTO_UDP,
+                    };
+                    let _ = TUPLE_TO_META.insert(&key, &meta, 0);
+                }
+            }
+        }
+
+        sa.user_ip4 = u32::from_ne_bytes([127, 0, 0, 1]);
+        sa.user_port = cfg.dns_port_v4.to_be() as u32;
+        return Ok(1);
+    }
 
     if is_loopback_v4(orig_ip_be) {
+        return Ok(1);
+    }
+
+    // If UDP interception is disabled, let non-DNS UDP pass through untouched.
+    if proto == IPPROTO_UDP && cfg.intercept_udp == 0 {
         return Ok(1);
     }
 
@@ -191,7 +250,6 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
     let ip_bytes = orig_ip_be.to_ne_bytes();
     orig_ip[0..4].copy_from_slice(&ip_bytes);
 
-    // Evaluate kernel fast-path policy: CIDR LPM -> PID policy -> Global default.
     let mut action = FastAction::from_u8(cfg.default_fast_action);
     let lpm_key = LpmKey::new(32, ip_bytes);
     if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
@@ -206,7 +264,7 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
             emit_event(KernelEvent {
                 kind: EVENT_BLOCKED,
                 family: AF_INET,
-                proto: IPPROTO_TCP,
+                proto,
                 _pad0: 0,
                 pid,
                 uid,
@@ -220,10 +278,10 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
                 timestamp_ns: unsafe { bpf_ktime_get_ns() },
                 comm,
             });
-            Ok(0) // EPERM
+            Ok(0)
         }
         FastAction::DirectWithStats => {
-            if cfg.track_direct_stats != 0 && cookie != 0 {
+            if !is_sendmsg && proto == IPPROTO_TCP && cfg.track_direct_stats != 0 && cookie != 0 {
                 let now = unsafe { bpf_ktime_get_ns() };
                 let stats = DirectSocketStats {
                     sock_cookie: cookie,
@@ -233,7 +291,7 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
                     dst_ip: orig_ip,
                     dst_port: orig_port,
                     family: AF_INET,
-                    proto: IPPROTO_TCP,
+                    proto,
                     _pad0: 0,
                     tx_bytes: 0,
                     rx_bytes: 0,
@@ -244,7 +302,7 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
                 emit_event(KernelEvent {
                     kind: EVENT_DIRECT_OPEN,
                     family: AF_INET,
-                    proto: IPPROTO_TCP,
+                    proto,
                     _pad0: 0,
                     pid,
                     uid,
@@ -261,10 +319,16 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
             }
             Ok(1)
         }
-        FastAction::InspectInUserspace | FastAction::RedirectProxy => {
-            if cfg.proxy_port_v4 == 0 || cookie == 0 {
+        FastAction::InspectInUserspace | FastAction::RedirectProxy | FastAction::RedirectDns => {
+            let redirect_port = if proto == IPPROTO_UDP {
+                cfg.udp_proxy_port_v4
+            } else {
+                cfg.proxy_port_v4
+            };
+            if redirect_port == 0 || cookie == 0 {
                 return Ok(1);
             }
+
             let meta = ConnMeta {
                 sock_cookie: cookie,
                 cgroup_id,
@@ -273,29 +337,37 @@ fn try_connect4(ctx: SockAddrContext) -> Result<i32, i64> {
                 orig_ip,
                 orig_port,
                 family: AF_INET,
-                proto: IPPROTO_TCP,
+                proto,
                 comm,
                 _pad: 0,
             };
             let _ = SOCK_COOKIE_META.insert(&cookie, &meta, 0);
 
-            // Rewrite destination to 127.0.0.1:<proxy_port_v4>.
+            if proto == IPPROTO_UDP && !sk.is_null() {
+                let src_port = unsafe { (*sk).src_port } as u16;
+                if src_port != 0 {
+                    let mut local_ip = [0u8; 16];
+                    local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    let key = TupleKey {
+                        local_ip,
+                        local_port: src_port,
+                        family: AF_INET,
+                        proto: IPPROTO_UDP,
+                    };
+                    let _ = TUPLE_TO_META.insert(&key, &meta, 0);
+                }
+            }
+
             sa.user_ip4 = u32::from_ne_bytes([127, 0, 0, 1]);
-            sa.user_port = cfg.proxy_port_v4.to_be() as u32;
+            sa.user_port = redirect_port.to_be() as u32;
             Ok(1)
         }
     }
 }
 
-#[cgroup_sock_addr(connect6)]
-pub fn connect6(ctx: SockAddrContext) -> i32 {
-    match try_connect6(ctx) {
-        Ok(ret) => ret,
-        Err(_) => 1,
-    }
-}
-
-fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
+/// Shared IPv6 socket address redirection logic for `connect6` and `sendmsg6`.
+#[inline(always)]
+fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i64> {
     let Some(cfg) = load_config() else {
         return Ok(1);
     };
@@ -304,7 +376,8 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
     }
 
     let sa = unsafe { &mut *ctx.sock_addr };
-    if sa.protocol != IPPROTO_TCP as u32 {
+    let proto = sa.protocol as u8;
+    if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
         return Ok(1);
     }
 
@@ -322,20 +395,66 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
     }
 
     let ip6 = sa.user_ip6;
-    let orig_port_be = sa.user_port as u16;
-    let orig_port = u16::from_be(orig_port_be);
+    let orig_port = u16::from_be(sa.user_port as u16);
 
     if is_loopback_v6(ip6) {
         return Ok(1);
     }
 
-    // Handle IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) as IPv4 for rules/loopback checks.
     let v4_mapped = is_v4_mapped_v6(ip6);
+    let orig_ip_bytes = ip6_words_to_bytes(ip6);
+
+    // DNS interception over IPv6 (including ::ffff:127.0.0.53:53).
+    let is_dns_target = orig_port == DNS_PORT && cfg.intercept_dns != 0 && cfg.dns_port_v6 != 0;
+    if is_dns_target && (!v4_mapped || !is_loopback_v4(ip6[3]) || is_systemd_resolved_stub(ip6[3]))
+    {
+        let uid = bpf_get_current_uid_gid() as u32;
+        let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+        let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+        let comm = current_comm();
+
+        if cookie != 0 {
+            let meta = ConnMeta {
+                sock_cookie: cookie,
+                cgroup_id,
+                pid,
+                uid,
+                orig_ip: orig_ip_bytes,
+                orig_port,
+                family: AF_INET6,
+                proto,
+                comm,
+                _pad: 0,
+            };
+            let _ = SOCK_COOKIE_META.insert(&cookie, &meta, 0);
+            if proto == IPPROTO_UDP && !sk.is_null() {
+                let src_port = unsafe { (*sk).src_port } as u16;
+                if src_port != 0 {
+                    let mut local_ip = [0u8; 16];
+                    local_ip[15] = 1; // ::1
+                    let key = TupleKey {
+                        local_ip,
+                        local_port: src_port,
+                        family: AF_INET6,
+                        proto: IPPROTO_UDP,
+                    };
+                    let _ = TUPLE_TO_META.insert(&key, &meta, 0);
+                }
+            }
+        }
+
+        sa.user_ip6 = [0, 0, 0, 1u32.to_be()];
+        sa.user_port = cfg.dns_port_v6.to_be() as u32;
+        return Ok(1);
+    }
+
     if v4_mapped && is_loopback_v4(ip6[3]) {
         return Ok(1);
     }
 
-    let orig_ip_bytes = ip6_words_to_bytes(ip6);
+    if proto == IPPROTO_UDP && cfg.intercept_udp == 0 {
+        return Ok(1);
+    }
 
     if v4_mapped {
         let ep_key = EndpointKeyV4 {
@@ -385,7 +504,7 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
             emit_event(KernelEvent {
                 kind: EVENT_BLOCKED,
                 family: AF_INET6,
-                proto: IPPROTO_TCP,
+                proto,
                 _pad0: 0,
                 pid,
                 uid,
@@ -402,7 +521,7 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
             Ok(0)
         }
         FastAction::DirectWithStats => {
-            if cfg.track_direct_stats != 0 && cookie != 0 {
+            if !is_sendmsg && proto == IPPROTO_TCP && cfg.track_direct_stats != 0 && cookie != 0 {
                 let now = unsafe { bpf_ktime_get_ns() };
                 let stats = DirectSocketStats {
                     sock_cookie: cookie,
@@ -412,7 +531,7 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
                     dst_ip: orig_ip_bytes,
                     dst_port: orig_port,
                     family: AF_INET6,
-                    proto: IPPROTO_TCP,
+                    proto,
                     _pad0: 0,
                     tx_bytes: 0,
                     rx_bytes: 0,
@@ -423,7 +542,7 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
                 emit_event(KernelEvent {
                     kind: EVENT_DIRECT_OPEN,
                     family: AF_INET6,
-                    proto: IPPROTO_TCP,
+                    proto,
                     _pad0: 0,
                     pid,
                     uid,
@@ -440,10 +559,16 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
             }
             Ok(1)
         }
-        FastAction::InspectInUserspace | FastAction::RedirectProxy => {
-            if cfg.proxy_port_v6 == 0 || cookie == 0 {
+        FastAction::InspectInUserspace | FastAction::RedirectProxy | FastAction::RedirectDns => {
+            let redirect_port = if proto == IPPROTO_UDP {
+                cfg.udp_proxy_port_v6
+            } else {
+                cfg.proxy_port_v6
+            };
+            if redirect_port == 0 || cookie == 0 {
                 return Ok(1);
             }
+
             let meta = ConnMeta {
                 sock_cookie: cookie,
                 cgroup_id,
@@ -452,18 +577,130 @@ fn try_connect6(ctx: SockAddrContext) -> Result<i32, i64> {
                 orig_ip: orig_ip_bytes,
                 orig_port,
                 family: AF_INET6,
-                proto: IPPROTO_TCP,
+                proto,
                 comm,
                 _pad: 0,
             };
             let _ = SOCK_COOKIE_META.insert(&cookie, &meta, 0);
 
-            // Rewrite destination to [::1]:<proxy_port_v6>.
+            if proto == IPPROTO_UDP && !sk.is_null() {
+                let src_port = unsafe { (*sk).src_port } as u16;
+                if src_port != 0 {
+                    let mut local_ip = [0u8; 16];
+                    local_ip[15] = 1; // ::1
+                    let key = TupleKey {
+                        local_ip,
+                        local_port: src_port,
+                        family: AF_INET6,
+                        proto: IPPROTO_UDP,
+                    };
+                    let _ = TUPLE_TO_META.insert(&key, &meta, 0);
+                }
+            }
+
             sa.user_ip6 = [0, 0, 0, 1u32.to_be()];
-            sa.user_port = cfg.proxy_port_v6.to_be() as u32;
+            sa.user_port = redirect_port.to_be() as u32;
             Ok(1)
         }
     }
+}
+
+#[cgroup_sock_addr(connect4)]
+pub fn connect4(ctx: SockAddrContext) -> i32 {
+    handle_sock_addr_v4(ctx, false).unwrap_or(1)
+}
+
+#[cgroup_sock_addr(connect6)]
+pub fn connect6(ctx: SockAddrContext) -> i32 {
+    handle_sock_addr_v6(ctx, false).unwrap_or(1)
+}
+
+#[cgroup_sock_addr(sendmsg4)]
+pub fn sendmsg4(ctx: SockAddrContext) -> i32 {
+    handle_sock_addr_v4(ctx, true).unwrap_or(1)
+}
+
+#[cgroup_sock_addr(sendmsg6)]
+pub fn sendmsg6(ctx: SockAddrContext) -> i32 {
+    handle_sock_addr_v6(ctx, true).unwrap_or(1)
+}
+
+/// Restores the original remote source IP:port on UDP replies coming back from
+/// `proxifierd`'s local UDP/DNS listeners so client applications see the exact
+/// remote server address they sent datagrams to.
+#[cgroup_sock_addr(recvmsg4)]
+pub fn recvmsg4(ctx: SockAddrContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+    if cookie == 0 {
+        return 1;
+    }
+    if let Some(meta) = unsafe { SOCK_COOKIE_META.get(&cookie) } {
+        if meta.family == AF_INET && meta.proto == IPPROTO_UDP {
+            let sa = unsafe { &mut *ctx.sock_addr };
+            sa.user_ip4 = u32::from_ne_bytes([
+                meta.orig_ip[0],
+                meta.orig_ip[1],
+                meta.orig_ip[2],
+                meta.orig_ip[3],
+            ]);
+            sa.user_port = meta.orig_port.to_be() as u32;
+        }
+    }
+    1
+}
+
+#[cgroup_sock_addr(recvmsg6)]
+pub fn recvmsg6(ctx: SockAddrContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+    if cookie == 0 {
+        return 1;
+    }
+    if let Some(meta) = unsafe { SOCK_COOKIE_META.get(&cookie) } {
+        if meta.family == AF_INET6 && meta.proto == IPPROTO_UDP {
+            let sa = unsafe { &mut *ctx.sock_addr };
+            sa.user_ip6 = bytes_to_ip6_words(meta.orig_ip);
+            sa.user_port = meta.orig_port.to_be() as u32;
+        }
+    }
+    1
+}
+
+/// Ensures `getpeername()` on redirected sockets returns the true original destination.
+#[cgroup_sock_addr(getpeername4)]
+pub fn getpeername4(ctx: SockAddrContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+    if cookie == 0 {
+        return 1;
+    }
+    if let Some(meta) = unsafe { SOCK_COOKIE_META.get(&cookie) } {
+        if meta.family == AF_INET {
+            let sa = unsafe { &mut *ctx.sock_addr };
+            sa.user_ip4 = u32::from_ne_bytes([
+                meta.orig_ip[0],
+                meta.orig_ip[1],
+                meta.orig_ip[2],
+                meta.orig_ip[3],
+            ]);
+            sa.user_port = meta.orig_port.to_be() as u32;
+        }
+    }
+    1
+}
+
+#[cgroup_sock_addr(getpeername6)]
+pub fn getpeername6(ctx: SockAddrContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+    if cookie == 0 {
+        return 1;
+    }
+    if let Some(meta) = unsafe { SOCK_COOKIE_META.get(&cookie) } {
+        if meta.family == AF_INET6 {
+            let sa = unsafe { &mut *ctx.sock_addr };
+            sa.user_ip6 = bytes_to_ip6_words(meta.orig_ip);
+            sa.user_port = meta.orig_port.to_be() as u32;
+        }
+    }
+    1
 }
 
 #[sock_ops]
@@ -481,6 +718,8 @@ fn try_sock_ops(ctx: SockOpsContext) -> Result<(), i64> {
 
     if op == BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB {
         // 1. If redirected to proxifierd, publish (local_ip, local_port) -> ConnMeta.
+        // Keep `SOCK_COOKIE_META` populated so `getpeername()` continues returning the
+        // original remote address throughout the socket's lifetime (LRU evicts old entries).
         if let Some(meta) = unsafe { SOCK_COOKIE_META.get(&cookie) } {
             let family = ctx.family() as u8;
             let mut local_ip = [0u8; 16];
@@ -497,7 +736,6 @@ fn try_sock_ops(ctx: SockOpsContext) -> Result<(), i64> {
             };
             let meta_copy = *meta;
             let _ = TUPLE_TO_META.insert(&key, &meta_copy, 0);
-            let _ = SOCK_COOKIE_META.remove(&cookie);
         }
 
         // 2. If tracked Direct connection, enable state transition callbacks so we detect close.
@@ -531,6 +769,7 @@ fn try_sock_ops(ctx: SockOpsContext) -> Result<(), i64> {
                 });
                 let _ = DIRECT_STATS.remove(&cookie);
             }
+            let _ = SOCK_COOKIE_META.remove(&cookie);
         }
     }
 
@@ -557,8 +796,6 @@ fn try_getsockopt(ctx: SockoptContext) -> Result<i32, i64> {
     }
 
     let family = unsafe { (*sk).family } as u8;
-    // On the server's accepted socket, the client's ephemeral (local_ip, local_port)
-    // is observed as `dst_ip4`/`dst_ip6` and `dst_port`.
     let mut client_ip = [0u8; 16];
     let client_port = u16::from_be(unsafe { (*sk).dst_port } as u16);
     if family == AF_INET {

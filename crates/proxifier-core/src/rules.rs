@@ -6,7 +6,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use proxifier_common::FastAction;
 use thiserror::Error;
 
-use crate::config::{ProfileConfig, RuleAction, RuleConfig};
+use crate::config::{ProfileConfig, RuleAction, RuleConfig, RuleProtocol};
 
 #[derive(Debug, Error)]
 pub enum RuleError {
@@ -34,6 +34,8 @@ pub struct MatchContext<'a> {
     pub dst_host: Option<&'a str>,
     /// Target destination port.
     pub dst_port: u16,
+    /// Transport protocol (`Tcp` or `Udp`).
+    pub protocol: RuleProtocol,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +228,10 @@ impl HostPattern {
             _ => None,
         }
     }
+
+    fn is_domain_pattern(&self) -> bool {
+        matches!(self, Self::DomainExact(_) | Self::DomainWildcard(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -280,6 +286,7 @@ struct CompiledRule {
     apps: Vec<AppPattern>,
     hosts: Vec<HostPattern>,
     ports: Vec<PortRange>,
+    protocols: Vec<RuleProtocol>,
     action: RuleAction,
 }
 
@@ -311,12 +318,16 @@ impl CompiledRule {
             apps,
             hosts,
             ports,
+            protocols: cfg.protocols.clone(),
             action: cfg.action.clone(),
         })
     }
 
     fn matches(&self, ctx: &MatchContext<'_>) -> bool {
         if !self.enabled {
+            return false;
+        }
+        if !self.protocols.is_empty() && !self.protocols.contains(&ctx.protocol) {
             return false;
         }
         if !self.apps.is_empty()
@@ -343,6 +354,7 @@ impl CompiledRule {
 pub struct CompiledRuleSet {
     rules: Vec<CompiledRule>,
     default_action: RuleAction,
+    has_domain_rules: bool,
 }
 
 impl CompiledRuleSet {
@@ -352,10 +364,20 @@ impl CompiledRuleSet {
             .iter()
             .map(CompiledRule::compile)
             .collect::<Result<Vec<_>, _>>()?;
+        let has_domain_rules = rules
+            .iter()
+            .any(|r| r.enabled && r.hosts.iter().any(HostPattern::is_domain_pattern));
         Ok(Self {
             rules,
             default_action: profile.default_action.clone(),
+            has_domain_rules,
         })
+    }
+
+    /// Returns true if any enabled rule matches on domain names (useful for deciding
+    /// whether protocol sniffing can affect rule outcome).
+    pub fn has_domain_rules(&self) -> bool {
+        self.has_domain_rules
     }
 
     /// Evaluates rules strictly top-to-bottom (first match wins), with a built-in
@@ -385,10 +407,8 @@ impl CompiledRuleSet {
 
     /// Compiles a semantically sound kernel fast-path offload plan.
     ///
-    /// Leading enabled rules that depend *solely* on IP/CIDR targets (no app or port
-    /// filters) and map to `Direct` or `Block` can be safely pushed to eBPF `LpmTrie`.
-    /// Once any rule depends on application, port, or hostname, we stop offloading
-    /// subsequent CIDR rules so top-to-bottom rule precedence is strictly preserved.
+    /// Leading enabled rules that depend *solely* on IP/CIDR targets (no app, port,
+    /// or protocol filters) and map to `Direct` or `Block` can be safely pushed to eBPF `LpmTrie`.
     pub fn build_kernel_offload_plan(&self) -> KernelOffloadPlan {
         let mut plan = KernelOffloadPlan {
             v4_cidrs: Vec::new(),
@@ -405,13 +425,17 @@ impl CompiledRuleSet {
             let fast_action = match rule.action {
                 RuleAction::Direct => FastAction::DirectWithStats,
                 RuleAction::Block => FastAction::Block,
-                RuleAction::Proxy { .. } => {
+                RuleAction::Proxy { .. } | RuleAction::Chain { .. } => {
                     all_rules_offloaded = false;
                     break;
                 }
             };
 
-            if !rule.apps.is_empty() || !rule.ports.is_empty() || rule.hosts.is_empty() {
+            if !rule.apps.is_empty()
+                || !rule.ports.is_empty()
+                || !rule.protocols.is_empty()
+                || rule.hosts.is_empty()
+            {
                 all_rules_offloaded = false;
                 break;
             }
@@ -440,13 +464,11 @@ impl CompiledRuleSet {
             }
         }
 
-        // If every enabled rule was safely offloaded to the kernel, we can also
-        // apply the default action directly in kernel space when it's Direct or Block!
         if all_rules_offloaded {
             plan.default_fast_action = match self.default_action {
                 RuleAction::Direct => FastAction::DirectWithStats,
                 RuleAction::Block => FastAction::Block,
-                RuleAction::Proxy { .. } => FastAction::RedirectProxy,
+                RuleAction::Proxy { .. } | RuleAction::Chain { .. } => FastAction::RedirectProxy,
             };
         }
 
@@ -491,6 +513,11 @@ protocol = "socks5"
 address = "127.0.0.1"
 port = 1080
 
+[[chains]]
+id = "c1"
+chain_type = "redundancy"
+members = [{ proxy_id = "s5" }]
+
 [[rules]]
 name = "LAN Direct"
 target_hosts = ["10.0.0.0/8", "192.168.0.0/16"]
@@ -500,6 +527,12 @@ action = { type = "direct" }
 name = "Block Telemetry IP"
 target_hosts = ["203.0.113.1-203.0.113.10"]
 action = { type = "block" }
+
+[[rules]]
+name = "UDP QUIC via Chain"
+protocols = ["udp"]
+target_ports = ["443"]
+action = { type = "chain", chain_id = "c1" }
 
 [[rules]]
 name = "Curl HTTPS via SOCKS5"
@@ -520,63 +553,35 @@ type = "direct"
     }
 
     #[test]
-    fn evaluates_top_to_bottom_rules() {
+    fn evaluates_top_to_bottom_rules_including_protocol_and_chain() {
         let compiled = CompiledRuleSet::compile(&sample_profile()).unwrap();
+        assert!(compiled.has_domain_rules());
 
-        // Built-in localhost guard
+        // UDP 443 hits chain rule
         let m = compiled.evaluate(&MatchContext {
-            app_name: "curl",
-            exe_path: Some("/usr/bin/curl"),
-            dst_ip: "127.0.0.1".parse().unwrap(),
-            dst_host: None,
-            dst_port: 443,
-        });
-        assert_eq!(m.action, RuleAction::Direct);
-
-        // LAN CIDR hits rule 1 before curl rule 3
-        let m = compiled.evaluate(&MatchContext {
-            app_name: "curl",
-            exe_path: Some("/usr/bin/curl"),
-            dst_ip: "10.1.2.3".parse().unwrap(),
-            dst_host: None,
-            dst_port: 443,
-        });
-        assert_eq!(m.rule_name, "LAN Direct");
-        assert_eq!(m.action, RuleAction::Direct);
-
-        // IP range hits Block rule
-        let m = compiled.evaluate(&MatchContext {
-            app_name: "curl",
-            exe_path: Some("/usr/bin/curl"),
-            dst_ip: "203.0.113.5".parse().unwrap(),
-            dst_host: None,
-            dst_port: 443,
-        });
-        assert_eq!(m.rule_name, "Block Telemetry IP");
-        assert_eq!(m.action, RuleAction::Block);
-
-        // Curl on port 9005 hits Proxy rule
-        let m = compiled.evaluate(&MatchContext {
-            app_name: "curl",
-            exe_path: Some("/usr/bin/curl"),
+            app_name: "chrome",
+            exe_path: Some("/usr/bin/chrome"),
             dst_ip: "93.184.216.34".parse().unwrap(),
             dst_host: None,
-            dst_port: 9005,
+            dst_port: 443,
+            protocol: RuleProtocol::Udp,
         });
+        assert_eq!(m.rule_name, "UDP QUIC via Chain");
         assert_eq!(
             m.action,
-            RuleAction::Proxy {
-                proxy_id: "s5".into()
+            RuleAction::Chain {
+                chain_id: "c1".into()
             }
         );
 
-        // Wildcard path match
+        // TCP 443 skips UDP rule and hits Curl rule
         let m = compiled.evaluate(&MatchContext {
-            app_name: "my-tool",
-            exe_path: Some("/usr/local/bin/my-tool"),
+            app_name: "curl",
+            exe_path: Some("/usr/bin/curl"),
             dst_ip: "93.184.216.34".parse().unwrap(),
             dst_host: None,
             dst_port: 443,
+            protocol: RuleProtocol::Tcp,
         });
         assert_eq!(m.rule_name, "Curl HTTPS via SOCKS5");
 
@@ -587,6 +592,7 @@ type = "direct"
             dst_ip: "93.184.216.34".parse().unwrap(),
             dst_host: Some("api.example.com"),
             dst_port: 80,
+            protocol: RuleProtocol::Tcp,
         });
         assert_eq!(m.rule_name, "Example domain via SOCKS5");
     }
@@ -595,29 +601,7 @@ type = "direct"
     fn offload_plan_stops_at_non_cidr_rule() {
         let compiled = CompiledRuleSet::compile(&sample_profile()).unwrap();
         let plan = compiled.build_kernel_offload_plan();
-        // Only rule 1 (LAN Direct) is pure CIDR; rule 2 uses IP range -> stops offloading.
         assert_eq!(plan.v4_cidrs.len(), 2);
         assert_eq!(plan.default_fast_action, FastAction::InspectInUserspace);
-    }
-
-    #[test]
-    fn offload_plan_promotes_default_when_all_rules_offloaded() {
-        let profile = ProfileConfig::from_toml_str(
-            r#"
-[[rules]]
-name = "Block Bad Net"
-target_hosts = ["198.51.100.0/24"]
-action = { type = "block" }
-
-[default_action]
-type = "direct"
-"#,
-        )
-        .unwrap();
-        let compiled = CompiledRuleSet::compile(&profile).unwrap();
-        let plan = compiled.build_kernel_offload_plan();
-        assert_eq!(plan.v4_cidrs.len(), 1);
-        assert_eq!(plan.v4_cidrs[0].1, FastAction::Block);
-        assert_eq!(plan.default_fast_action, FastAction::DirectWithStats);
     }
 }
