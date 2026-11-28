@@ -2,11 +2,17 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   package-linux-x86_64:
@@ -14,6 +20,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            CLEAN_VER="${GITHUB_REF_NAME#v}"
+            echo "is_preview=false" >> "${GITHUB_OUTPUT}"
+            echo "pkg_version=${CLEAN_VER}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "release_name=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            BASE_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+            SHORT_SHA="${GITHUB_SHA::7}"
+            echo "is_preview=true" >> "${GITHUB_OUTPUT}"
+            echo "pkg_version=${BASE_VER}~preview.${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=preview" >> "${GITHUB_OUTPUT}"
+            echo "release_name=Preview (${BASE_VER}~preview.${SHORT_SHA})" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Install dependencies
         run: |
@@ -44,16 +68,43 @@ jobs:
 
       - name: Build Tarball & Debian package
         env:
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ steps.meta.outputs.pkg_version }}
         run: |
-          CLEAN_VER="${VERSION#v}"
-          VERSION="${CLEAN_VER}" ./packaging/scripts/build-tarball.sh
-          VERSION="${CLEAN_VER}" ./packaging/scripts/build-deb.sh
+          VERSION="${VERSION}" ./packaging/scripts/build-tarball.sh
+          VERSION="${VERSION}" ./packaging/scripts/build-deb.sh
 
-      - name: Publish GitHub Release
+      - name: Reset rolling preview tag & old assets
+        if: steps.meta.outputs.is_preview == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete preview --yes --cleanup-tag || true
+          git tag -f preview "${GITHUB_SHA}"
+          git push -f origin refs/tags/preview
+
+      - name: Publish Preview Release
+        if: steps.meta.outputs.is_preview == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: preview
+          name: ${{ steps.meta.outputs.release_name }}
+          prerelease: true
+          make_latest: false
+          body: |
+            Automated preview build from `main` (`${{ github.sha }}`).
           files: |
             dist/*.tar.gz
             dist/*.deb
+
+      - name: Publish Official Release
+        if: steps.meta.outputs.is_preview == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: ${{ steps.meta.outputs.release_name }}
+          prerelease: false
+          make_latest: true
           generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.deb
