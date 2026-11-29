@@ -166,13 +166,18 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
         return Ok(1);
     }
 
-    // Bypass sockets in foreign network namespaces (e.g. Docker/Podman containers),
-    // because redirecting them to 127.0.0.1 would target the container's own loopback
-    // where `proxifierd` is not listening.
+    // Foreign network namespaces (e.g. Docker/Podman bridge containers):
+    // redirect to the host bridge IPv4 (`cfg.bridge_ip_v4`) if configured,
+    // or bypass cleanly when `bridge_ip_v4 == 0` so we never redirect into
+    // the container's own isolated loopback.
+    let mut is_foreign_netns = false;
     if cfg.daemon_netns_cookie != 0 {
         let netns_cookie = unsafe { bpf_get_netns_cookie(ctx.as_ptr() as *mut _) };
         if netns_cookie != 0 && netns_cookie != cfg.daemon_netns_cookie {
-            return Ok(1);
+            if cfg.bridge_ip_v4 == 0 {
+                return Ok(1);
+            }
+            is_foreign_netns = true;
         }
     }
 
@@ -197,6 +202,16 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
 
     let orig_ip_be = sa.user_ip4;
     let orig_port = u16::from_be(sa.user_port as u16);
+
+    if is_foreign_netns && orig_ip_be == cfg.bridge_ip_v4 {
+        return Ok(1);
+    }
+
+    let redirect_ip_be = if is_foreign_netns {
+        cfg.bridge_ip_v4
+    } else {
+        u32::from_ne_bytes([127, 0, 0, 1])
+    };
 
     // DNS interception: catch outbound :53 AND systemd-resolved stub 127.0.0.53:53
     // before the generic loopback bypass so we preserve application PID attribution!
@@ -227,7 +242,12 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
                 let src_port = unsafe { (*sk).src_port } as u16;
                 if src_port != 0 {
                     let mut local_ip = [0u8; 16];
-                    local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    if is_foreign_netns {
+                        let src_ip4 = unsafe { (*sk).src_ip4 };
+                        local_ip[0..4].copy_from_slice(&src_ip4.to_ne_bytes());
+                    } else {
+                        local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    }
                     let key = TupleKey {
                         local_ip,
                         local_port: src_port,
@@ -239,7 +259,7 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
             }
         }
 
-        sa.user_ip4 = u32::from_ne_bytes([127, 0, 0, 1]);
+        sa.user_ip4 = redirect_ip_be;
         sa.user_port = cfg.dns_port_v4.to_be() as u32;
         return Ok(1);
     }
@@ -375,7 +395,12 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
                 let src_port = unsafe { (*sk).src_port } as u16;
                 if src_port != 0 {
                     let mut local_ip = [0u8; 16];
-                    local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    if is_foreign_netns {
+                        let src_ip4 = unsafe { (*sk).src_ip4 };
+                        local_ip[0..4].copy_from_slice(&src_ip4.to_ne_bytes());
+                    } else {
+                        local_ip[0..4].copy_from_slice(&[127, 0, 0, 1]);
+                    }
                     let key = TupleKey {
                         local_ip,
                         local_port: src_port,
@@ -386,7 +411,7 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
                 }
             }
 
-            sa.user_ip4 = u32::from_ne_bytes([127, 0, 0, 1]);
+            sa.user_ip4 = redirect_ip_be;
             sa.user_port = redirect_port.to_be() as u32;
             Ok(1)
         }

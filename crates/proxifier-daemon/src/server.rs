@@ -1,4 +1,4 @@
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,15 +24,35 @@ use crate::state::{
 
 pub struct BoundListeners {
     pub v4: TcpListener,
+    pub v4_bridge: Option<TcpListener>,
     pub v6: Option<TcpListener>,
 }
 
-pub async fn bind_tcp_listeners(profile: &ProfileConfig) -> Result<BoundListeners> {
+pub async fn bind_tcp_listeners(
+    profile: &ProfileConfig,
+    bridge_ip_v4: Option<Ipv4Addr>,
+) -> Result<BoundListeners> {
     let v4_addr: SocketAddr = ([127, 0, 0, 1], profile.daemon.listen_port_v4).into();
     let v4 = TcpListener::bind(v4_addr)
         .await
         .with_context(|| format!("failed to bind IPv4 proxy listener on {v4_addr}"))?;
     info!(addr = %v4_addr, "TCP transparent listener bound (IPv4)");
+
+    let v4_bridge = if let Some(ip) = bridge_ip_v4 {
+        let addr: SocketAddr = (ip, profile.daemon.listen_port_v4).into();
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                info!(addr = %addr, "TCP transparent listener bound (container bridge IPv4)");
+                Some(listener)
+            }
+            Err(err) => {
+                warn!(addr = %addr, "container bridge IPv4 TCP listener unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let v6 = if profile.daemon.listen_port_v6 != 0 {
         let v6_addr: SocketAddr = (Ipv6Addr::LOCALHOST, profile.daemon.listen_port_v6).into();
@@ -50,7 +70,7 @@ pub async fn bind_tcp_listeners(profile: &ProfileConfig) -> Result<BoundListener
         None
     };
 
-    Ok(BoundListeners { v4, v6 })
+    Ok(BoundListeners { v4, v4_bridge, v6 })
 }
 
 pub fn spawn_tcp_accept_loops(listeners: BoundListeners, ctx: Arc<DaemonContext>) {
@@ -58,6 +78,13 @@ pub fn spawn_tcp_accept_loops(listeners: BoundListeners, ctx: Arc<DaemonContext>
     tokio::spawn(async move {
         accept_loop(listeners.v4, ctx_v4).await;
     });
+
+    if let Some(bridge_listener) = listeners.v4_bridge {
+        let ctx_bridge = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            accept_loop(bridge_listener, ctx_bridge).await;
+        });
+    }
 
     if let Some(v6_listener) = listeners.v6 {
         tokio::spawn(async move {

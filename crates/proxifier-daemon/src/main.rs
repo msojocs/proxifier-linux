@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::dns_server::{bind_dns_listeners, spawn_dns_servers};
-use crate::ebpf::{spawn_ringbuf_consumer, EbpfRuntime};
+use crate::ebpf::{resolve_container_bridge_ip, spawn_ringbuf_consumer, EbpfRuntime};
 use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server};
 use crate::proc_cache::ProcCache;
 use crate::server::{bind_tcp_listeners, spawn_tcp_accept_loops};
@@ -103,9 +103,18 @@ async fn main() -> Result<()> {
 
     // 1. Bind all local listeners (TCP, UDP, DNS, IPC) BEFORE attaching eBPF hooks so
     //    no redirected connection or datagram can arrive before listeners are ready.
-    let tcp_listeners = bind_tcp_listeners(&active_runtime.profile).await?;
-    let udp_listeners = bind_udp_listeners(&active_runtime.profile).await?;
-    let dns_listeners = bind_dns_listeners(&active_runtime.profile).await?;
+    let container_bridge_ip = resolve_container_bridge_ip(&active_runtime.profile);
+    if let Some(ip) = container_bridge_ip {
+        info!(bridge_ip = %ip, "container bridge IPv4 detected for Docker/Podman interception");
+    }
+    let tcp_listeners = bind_tcp_listeners(&active_runtime.profile, container_bridge_ip).await?;
+    let udp_listeners = bind_udp_listeners(&active_runtime.profile, container_bridge_ip).await?;
+    let dns_listeners = bind_dns_listeners(&active_runtime.profile, container_bridge_ip).await?;
+    let effective_bridge_ip = if tcp_listeners.v4_bridge.is_some() {
+        container_bridge_ip
+    } else {
+        None
+    };
 
     let ipc_socket_path = cli
         .ipc_socket
@@ -141,6 +150,7 @@ async fn main() -> Result<()> {
             &cgroup_path,
             &active_runtime.profile,
             &offload_plan,
+            effective_bridge_ip,
         )?;
         (Some(runtime), Some(ring_buf))
     };

@@ -1,5 +1,6 @@
+use std::ffi::CStr;
 use std::fs::File;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,7 @@ pub struct EbpfRuntime {
     ebpf: Mutex<Ebpf>,
     tuple_map: Mutex<BpfHashMap<MapData, TupleKey, ConnMeta>>,
     daemon_netns_cookie: u64,
+    bridge_ip_v4: Option<Ipv4Addr>,
     ebpf_path: PathBuf,
     ebpf_mtime_ms: Option<u64>,
 }
@@ -46,6 +48,7 @@ impl EbpfRuntime {
         cgroup_path: &Path,
         profile: &ProfileConfig,
         offload_plan: &KernelOffloadPlan,
+        bridge_ip_v4: Option<Ipv4Addr>,
     ) -> Result<(Arc<Self>, RingBuf<MapData>)> {
         let resolved_ebpf_path =
             std::fs::canonicalize(ebpf_path).unwrap_or_else(|_| ebpf_path.to_path_buf());
@@ -71,7 +74,14 @@ impl EbpfRuntime {
 
         // Populate maps BEFORE attaching hooks so the very first intercepted
         // connection sees valid config and anti-loop exemptions.
-        populate_maps(&mut ebpf, profile, offload_plan, true, daemon_netns_cookie)?;
+        populate_maps(
+            &mut ebpf,
+            profile,
+            offload_plan,
+            true,
+            daemon_netns_cookie,
+            bridge_ip_v4,
+        )?;
 
         let cgroup_file = File::open(cgroup_path).with_context(|| {
             format!(
@@ -146,6 +156,7 @@ impl EbpfRuntime {
             udp_intercept = profile.daemon.intercept_udp,
             default_fast = ?offload_plan.default_fast_action,
             daemon_netns_cookie,
+            bridge_ip_v4 = ?bridge_ip_v4,
             "eBPF cgroup v2 programs loaded and attached (12 hooks)"
         );
 
@@ -153,6 +164,7 @@ impl EbpfRuntime {
             ebpf: Mutex::new(ebpf),
             tuple_map: Mutex::new(tuple_map),
             daemon_netns_cookie,
+            bridge_ip_v4,
             ebpf_path: resolved_ebpf_path,
             ebpf_mtime_ms,
         });
@@ -181,6 +193,7 @@ impl EbpfRuntime {
             offload_plan,
             enabled,
             self.daemon_netns_cookie,
+            self.bridge_ip_v4,
         )
     }
 
@@ -216,7 +229,21 @@ impl EbpfRuntime {
     pub fn lookup_udp_meta(&self, peer_addr: SocketAddr) -> Option<ConnMeta> {
         let key = socket_addr_to_tuple_key(peer_addr, IPPROTO_UDP);
         let map = self.tuple_map.lock().expect("tuple_map lock poisoned");
-        map.get(&key, 0).ok()
+        if let Ok(meta) = map.get(&key, 0) {
+            return Some(meta);
+        }
+        // Unbound UDP sockets in foreign network namespaces may have `src_ip4 == 0` at `sendmsg4`
+        // time, so fall back to `(0.0.0.0, peer_port)` for IPv4 peers.
+        if let SocketAddr::V4(v4) = peer_addr {
+            let wildcard = TupleKey {
+                local_ip: [0u8; 16],
+                local_port: v4.port(),
+                family: AF_INET,
+                proto: IPPROTO_UDP,
+            };
+            return map.get(&wildcard, 0).ok();
+        }
+        None
     }
 
     fn remove_tuple_entry(&self, peer_addr: SocketAddr, proto: u8) {
@@ -262,6 +289,7 @@ fn populate_maps(
     offload_plan: &KernelOffloadPlan,
     enabled: bool,
     daemon_netns_cookie: u64,
+    bridge_ip_v4: Option<Ipv4Addr>,
 ) -> Result<()> {
     // 1. Exempt proxifierd's own PID.
     {
@@ -363,11 +391,99 @@ fn populate_maps(
                 .stats_report_interval_ms
                 .saturating_mul(1_000_000),
             daemon_netns_cookie,
+            bridge_ip_v4: if profile.daemon.intercept_containers {
+                bridge_ip_v4
+                    .map(|ip| u32::from_ne_bytes(ip.octets()))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            _pad1: 0,
         };
         cfg_map.set(0, cfg, 0)?;
     }
 
     Ok(())
+}
+
+/// Resolves the host bridge IPv4 address used to intercept traffic from containers in
+/// isolated bridge network namespaces (e.g. Docker `docker0`, Podman `podman0`, or `br-*`).
+pub fn resolve_container_bridge_ip(profile: &ProfileConfig) -> Option<Ipv4Addr> {
+    if !profile.daemon.intercept_containers {
+        return None;
+    }
+    if let Some(raw) = profile.daemon.container_bridge_ip.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match trimmed.parse::<Ipv4Addr>() {
+                Ok(ip) if !ip.is_unspecified() && !ip.is_loopback() => return Some(ip),
+                Ok(ip) => {
+                    warn!(
+                        ip = %ip,
+                        "configured daemon.container_bridge_ip must be a non-loopback IPv4 address; ignoring"
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    warn!(
+                        raw = trimmed,
+                        "invalid daemon.container_bridge_ip ({err}); ignoring"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    let ifaces = list_host_ipv4_interfaces();
+    pick_bridge_ipv4(&ifaces)
+}
+
+fn pick_bridge_ipv4(ifaces: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    for preferred in ["docker0", "podman0", "cni-podman0"] {
+        if let Some((_, ip)) = ifaces.iter().find(|(name, _)| name == preferred) {
+            return Some(*ip);
+        }
+    }
+    let mut custom_bridges: Vec<(&str, Ipv4Addr)> = ifaces
+        .iter()
+        .filter(|(name, _)| name.starts_with("br-"))
+        .map(|(name, ip)| (name.as_str(), *ip))
+        .collect();
+    custom_bridges.sort_by_key(|(name, _)| *name);
+    custom_bridges.first().map(|(_, ip)| *ip)
+}
+
+fn list_host_ipv4_interfaces() -> Vec<(String, Ipv4Addr)> {
+    let mut result = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return result;
+    }
+
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    result.push((name, ip));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    unsafe {
+        libc::freeifaddrs(ifap);
+    }
+    result
 }
 
 /// Queries the kernel network namespace cookie (`SO_NETNS_COOKIE`) of the current process.
@@ -676,6 +792,26 @@ mod tests {
         assert_ne!(
             cookie, 0,
             "SO_NETNS_COOKIE should return a non-zero cookie on Linux 5.12+"
+        );
+    }
+
+    #[test]
+    fn picks_preferred_container_bridge_ipv4() {
+        let ifaces = vec![
+            ("enp1s0".to_string(), Ipv4Addr::new(192, 168, 8, 106)),
+            ("br-f36701".to_string(), Ipv4Addr::new(172, 18, 0, 1)),
+            ("docker0".to_string(), Ipv4Addr::new(172, 17, 0, 1)),
+        ];
+        assert_eq!(pick_bridge_ipv4(&ifaces), Some(Ipv4Addr::new(172, 17, 0, 1)));
+
+        let custom_only = vec![
+            ("enp1s0".to_string(), Ipv4Addr::new(192, 168, 8, 106)),
+            ("br-z".to_string(), Ipv4Addr::new(172, 19, 0, 1)),
+            ("br-a".to_string(), Ipv4Addr::new(172, 18, 0, 1)),
+        ];
+        assert_eq!(
+            pick_bridge_ipv4(&custom_only),
+            Some(Ipv4Addr::new(172, 18, 0, 1))
         );
     }
 }

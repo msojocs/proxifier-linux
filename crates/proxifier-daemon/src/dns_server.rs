@@ -1,4 +1,4 @@
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -12,17 +12,24 @@ use crate::state::DaemonContext;
 
 pub struct BoundDnsListeners {
     pub udp_v4: Option<Arc<UdpSocket>>,
+    pub udp_v4_bridge: Option<Arc<UdpSocket>>,
     pub udp_v6: Option<Arc<UdpSocket>>,
     pub tcp_v4: Option<TcpListener>,
+    pub tcp_v4_bridge: Option<TcpListener>,
     pub tcp_v6: Option<TcpListener>,
 }
 
-pub async fn bind_dns_listeners(profile: &ProfileConfig) -> Result<BoundDnsListeners> {
+pub async fn bind_dns_listeners(
+    profile: &ProfileConfig,
+    bridge_ip_v4: Option<Ipv4Addr>,
+) -> Result<BoundDnsListeners> {
     if !profile.dns.enabled {
         return Ok(BoundDnsListeners {
             udp_v4: None,
+            udp_v4_bridge: None,
             udp_v6: None,
             tcp_v4: None,
+            tcp_v4_bridge: None,
             tcp_v6: None,
         });
     }
@@ -38,6 +45,24 @@ pub async fn bind_dns_listeners(profile: &ProfileConfig) -> Result<BoundDnsListe
         None
     };
 
+    let udp_v4_bridge = if profile.daemon.dns_listen_port_v4 != 0
+        && let Some(ip) = bridge_ip_v4
+    {
+        let addr: SocketAddr = (ip, profile.daemon.dns_listen_port_v4).into();
+        match UdpSocket::bind(addr).await {
+            Ok(sock) => {
+                info!(addr = %addr, "built-in DNS UDP listener bound (container bridge IPv4)");
+                Some(Arc::new(sock))
+            }
+            Err(err) => {
+                warn!(addr = %addr, "container bridge IPv4 DNS UDP listener unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let tcp_v4 = if profile.daemon.dns_listen_port_v4 != 0 {
         let addr: SocketAddr = ([127, 0, 0, 1], profile.daemon.dns_listen_port_v4).into();
         let listener = TcpListener::bind(addr)
@@ -45,6 +70,24 @@ pub async fn bind_dns_listeners(profile: &ProfileConfig) -> Result<BoundDnsListe
             .with_context(|| format!("failed to bind IPv4 DNS TCP listener on {addr}"))?;
         info!(addr = %addr, "built-in DNS TCP listener bound (IPv4)");
         Some(listener)
+    } else {
+        None
+    };
+
+    let tcp_v4_bridge = if profile.daemon.dns_listen_port_v4 != 0
+        && let Some(ip) = bridge_ip_v4
+    {
+        let addr: SocketAddr = (ip, profile.daemon.dns_listen_port_v4).into();
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                info!(addr = %addr, "built-in DNS TCP listener bound (container bridge IPv4)");
+                Some(listener)
+            }
+            Err(err) => {
+                warn!(addr = %addr, "container bridge IPv4 DNS TCP listener unavailable: {err}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -83,14 +126,22 @@ pub async fn bind_dns_listeners(profile: &ProfileConfig) -> Result<BoundDnsListe
 
     Ok(BoundDnsListeners {
         udp_v4,
+        udp_v4_bridge,
         udp_v6,
         tcp_v4,
+        tcp_v4_bridge,
         tcp_v6,
     })
 }
 
 pub fn spawn_dns_servers(listeners: BoundDnsListeners, ctx: Arc<DaemonContext>) {
     if let Some(sock) = listeners.udp_v4 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            udp_dns_loop(sock, c).await;
+        });
+    }
+    if let Some(sock) = listeners.udp_v4_bridge {
         let c = Arc::clone(&ctx);
         tokio::spawn(async move {
             udp_dns_loop(sock, c).await;
@@ -103,6 +154,12 @@ pub fn spawn_dns_servers(listeners: BoundDnsListeners, ctx: Arc<DaemonContext>) 
         });
     }
     if let Some(listener) = listeners.tcp_v4 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            tcp_dns_loop(listener, c).await;
+        });
+    }
+    if let Some(listener) = listeners.tcp_v4_bridge {
         let c = Arc::clone(&ctx);
         tokio::spawn(async move {
             tcp_dns_loop(listener, c).await;

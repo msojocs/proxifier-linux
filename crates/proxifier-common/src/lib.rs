@@ -90,8 +90,13 @@ pub struct GlobalConfig {
     pub stats_report_interval_ns: u64,
     /// Network namespace cookie (`SO_NETNS_COOKIE`) of `proxifierd`.
     /// When non-zero, sockets belonging to any other network namespace (e.g. Docker containers)
-    /// are bypassed so their traffic is not redirected into their own isolated loopback.
+    /// are redirected to `bridge_ip_v4` if configured, or bypassed when `bridge_ip_v4 == 0`.
     pub daemon_netns_cookie: u64,
+    /// Host bridge IPv4 address in network byte order (e.g. `docker0` `172.17.0.1`) used as
+    /// the redirect target for foreign network namespaces (Docker/Podman bridge containers).
+    /// `0` disables cross-netns redirection (foreign netns sockets are bypassed).
+    pub bridge_ip_v4: u32,
+    pub _pad1: u32,
 }
 
 impl GlobalConfig {
@@ -113,6 +118,8 @@ impl GlobalConfig {
             exempt_mark: PROXIFIER_SO_MARK,
             stats_report_interval_ns: 1_000_000_000, // 1s
             daemon_netns_cookie: 0,
+            bridge_ip_v4: 0,
+            _pad1: 0,
         }
     }
 }

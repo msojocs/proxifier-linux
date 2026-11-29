@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,12 +22,20 @@ use crate::state::{
 
 pub struct BoundUdpListeners {
     pub v4: Option<Arc<UdpSocket>>,
+    pub v4_bridge: Option<Arc<UdpSocket>>,
     pub v6: Option<Arc<UdpSocket>>,
 }
 
-pub async fn bind_udp_listeners(profile: &ProfileConfig) -> Result<BoundUdpListeners> {
+pub async fn bind_udp_listeners(
+    profile: &ProfileConfig,
+    bridge_ip_v4: Option<Ipv4Addr>,
+) -> Result<BoundUdpListeners> {
     if !profile.daemon.intercept_udp {
-        return Ok(BoundUdpListeners { v4: None, v6: None });
+        return Ok(BoundUdpListeners {
+            v4: None,
+            v4_bridge: None,
+            v6: None,
+        });
     }
 
     let v4 = if profile.daemon.udp_listen_port_v4 != 0 {
@@ -37,6 +45,24 @@ pub async fn bind_udp_listeners(profile: &ProfileConfig) -> Result<BoundUdpListe
             .with_context(|| format!("failed to bind IPv4 UDP proxy listener on {addr}"))?;
         info!(addr = %addr, "UDP transparent listener bound (IPv4)");
         Some(Arc::new(sock))
+    } else {
+        None
+    };
+
+    let v4_bridge = if profile.daemon.udp_listen_port_v4 != 0
+        && let Some(ip) = bridge_ip_v4
+    {
+        let addr: SocketAddr = (ip, profile.daemon.udp_listen_port_v4).into();
+        match UdpSocket::bind(addr).await {
+            Ok(sock) => {
+                info!(addr = %addr, "UDP transparent listener bound (container bridge IPv4)");
+                Some(Arc::new(sock))
+            }
+            Err(err) => {
+                warn!(addr = %addr, "container bridge IPv4 UDP listener unavailable: {err}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -57,11 +83,17 @@ pub async fn bind_udp_listeners(profile: &ProfileConfig) -> Result<BoundUdpListe
         None
     };
 
-    Ok(BoundUdpListeners { v4, v6 })
+    Ok(BoundUdpListeners { v4, v4_bridge, v6 })
 }
 
 pub fn spawn_udp_servers(listeners: BoundUdpListeners, ctx: Arc<DaemonContext>) {
     if let Some(sock) = listeners.v4 {
+        let c = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            udp_accept_loop(sock, c).await;
+        });
+    }
+    if let Some(sock) = listeners.v4_bridge {
         let c = Arc::clone(&ctx);
         tokio::spawn(async move {
             udp_accept_loop(sock, c).await;

@@ -96,6 +96,14 @@ pub struct DaemonConfig {
     /// Detect infinite DNS resolution loops and bypass Fake-IP / break recursive lookups.
     #[serde(default = "default_true")]
     pub detect_dns_loop: bool,
+    /// Intercept traffic from containers in isolated bridge network namespaces (e.g. Docker `docker0`)
+    /// by redirecting them to the host bridge IPv4 address instead of container loopback.
+    #[serde(default = "default_true")]
+    pub intercept_containers: bool,
+    /// Optional explicit host bridge IPv4 address (e.g. `"172.17.0.1"`) for container interception.
+    /// When omitted, `proxifierd` auto-detects `docker0` / `podman0` / `br-*`.
+    #[serde(default)]
+    pub container_bridge_ip: Option<String>,
 }
 
 fn default_listen_port_v4() -> u16 {
@@ -156,6 +164,8 @@ impl Default for DaemonConfig {
             ipc_allowed_group: default_ipc_allowed_group(),
             detect_connection_loop: true,
             detect_dns_loop: true,
+            intercept_containers: true,
+            container_bridge_ip: None,
         }
     }
 }

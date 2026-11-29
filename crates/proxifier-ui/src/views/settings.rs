@@ -269,6 +269,24 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     &theme,
                 ))
                 .child(setting_switch_row(
+                    "set-intercept-containers",
+                    lang.t(
+                        "接管 Docker / 容器网桥流量",
+                        "Intercept Docker / Container Bridge Traffic",
+                    ),
+                    lang.t(
+                        "自动通过宿主机网桥 IP（如 docker0）接管独立网络命名空间容器的 DNS/TCP/UDP 流量并应用规则",
+                        "Redirect isolated bridge container traffic (e.g. Docker default bridge) via host bridge IPv4",
+                    ),
+                    daemon_cfg.intercept_containers,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.save_profile_mutation(|p| p.daemon.intercept_containers = next);
+                        cx.notify();
+                    }),
+                    &theme,
+                ))
+                .child(setting_switch_row(
                     "set-sniff-tls",
                     lang.t("TLS SNI 首包域名嗅探", "TLS SNI Hostname Sniffing"),
                     lang.t(
