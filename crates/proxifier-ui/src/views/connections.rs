@@ -4,7 +4,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, Icon, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, Icon, InteractiveElementExt, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, uniform_list, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -372,6 +372,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     .collect()
             }),
         )
+        .track_scroll(&app.conn_v_scroll)
         .flex_1()
         .w_full()
         .into_any_element()
@@ -423,6 +424,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .id("connections-h-scroll")
                         .size_full()
                         .overflow_x_scroll()
+                        .lock_scroll_axis()
                         .track_scroll(&app.conn_h_scroll)
                         .child(
                             v_flex()
@@ -433,6 +435,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .child(table_body),
                         ),
                 )
-                .horizontal_scrollbar(&app.conn_h_scroll),
+                .horizontal_scrollbar(&app.conn_h_scroll)
+                .vertical_scrollbar(&app.conn_v_scroll),
         )
 }

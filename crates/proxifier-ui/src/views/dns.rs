@@ -1,4 +1,5 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
@@ -175,37 +176,45 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         ))
                         .into_any_element()
                 } else {
-                    uniform_list(
-                        "fake-ip-list",
-                        entries_len,
-                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                            let theme = cx.theme().clone();
-                            range
-                                .map(|idx| {
-                                    let entry = &this.state.fake_ip_entries[idx];
-                                    h_flex()
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px_3()
-                                        .gap_4()
-                                        .items_center()
-                                        .border_b_1()
-                                        .border_color(theme.border)
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .w(px(220.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(entry.ip.to_string()),
-                                        )
-                                        .child(div().flex_1().child(entry.domain.clone()))
-                                })
-                                .collect()
-                        }),
-                    )
-                    .flex_1()
-                    .w_full()
-                    .into_any_element()
+                    div()
+                        .relative()
+                        .flex_1()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            uniform_list(
+                                "fake-ip-list",
+                                entries_len,
+                                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                    let theme = cx.theme().clone();
+                                    range
+                                        .map(|idx| {
+                                            let entry = &this.state.fake_ip_entries[idx];
+                                            h_flex()
+                                                .w_full()
+                                                .h(px(28.0))
+                                                .px_3()
+                                                .gap_4()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .w(px(220.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(entry.ip.to_string()),
+                                                )
+                                                .child(div().flex_1().child(entry.domain.clone()))
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .track_scroll(&app.dns_v_scroll)
+                            .size_full(),
+                        )
+                        .vertical_scrollbar(&app.dns_v_scroll)
+                        .into_any_element()
                 }),
         )
 }

@@ -3,7 +3,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IndexPath, InteractiveElementExt, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -234,9 +234,12 @@ pub fn render(
         }));
 
     let rows_body = v_flex()
+        .id("rules-v-scroll")
         .flex_1()
         .w_full()
-        .overflow_y_scrollbar()
+        .overflow_y_scroll()
+        .lock_scroll_axis()
+        .track_scroll(&app.rule_v_scroll)
         .children(rules_snapshot.into_iter().enumerate().map(|(idx, rule)| {
             let mut app_parts = Vec::new();
             if !rule.applications.is_empty() {
@@ -576,6 +579,7 @@ pub fn render(
                         .id("rules-h-scroll")
                         .size_full()
                         .overflow_x_scroll()
+                        .lock_scroll_axis()
                         .track_scroll(&app.rule_h_scroll)
                         .child(
                             v_flex()
@@ -586,6 +590,7 @@ pub fn render(
                                 .child(rows_body),
                         ),
                 )
-                .horizontal_scrollbar(&app.rule_h_scroll),
+                .horizontal_scrollbar(&app.rule_h_scroll)
+                .vertical_scrollbar(&app.rule_v_scroll),
         )
 }

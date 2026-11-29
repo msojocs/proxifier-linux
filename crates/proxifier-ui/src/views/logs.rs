@@ -328,6 +328,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
         .child(
             div()
                 .id("logs-page-context-area")
+                .relative()
                 .flex_1()
                 .w_full()
                 .overflow_hidden()
@@ -404,6 +405,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     .size_full()
                     .into_any_element()
                 })
+                .vertical_scrollbar(&app.logs_list_scroll)
                 .context_menu(move |menu, window, cx| {
                     build_log_context_menu(
                         menu,
