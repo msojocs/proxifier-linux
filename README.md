@@ -22,6 +22,15 @@
 - **实时监控与诊断**：桌面端提供可调列宽的实时连接表、吞吐速率图表、Proxifier 风格实时日志（支持右键复制、等级与字号切换）、规则干跑模拟器和代理连通性检测。
 - **兼容原版配置**：支持导入 Proxifier 3/4 导出的 `.ppx`（XML）配置文件，并支持中英文界面与暗/亮主题切换。
 
+## 界面截图
+
+|  |  |
+| :---: | :---: |
+| <img src="./docs/screenshots/connections.webp" alt="实时连接与流量监控" width="100%" /> | <img src="./docs/screenshots/rules.webp" alt="代理规则" width="100%" /> |
+| **实时连接与流量监控** | **代理规则：自顶向下优先匹配** |
+| <img src="./docs/screenshots/proxies.webp" alt="代理服务器与代理链" width="100%" /> | <img src="./docs/screenshots/logs.webp" alt="实时日志" width="100%" /> |
+| **代理服务器与代理链** | **Proxifier 风格实时日志** |
+
 ## 安装
 
 可以从 GitHub [Releases](../../releases) 下载打包好的 `.deb` 安装包或 `.tar.gz` 压缩包（`main` 分支每次推送会自动更新 `preview` 预发布包，`v*` 标签会发布正式版）。
