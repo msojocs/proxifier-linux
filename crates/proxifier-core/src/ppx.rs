@@ -346,6 +346,8 @@ pub fn import_ppx_str(xml: &str, profile_name: Option<&str>) -> Result<PpxImport
                     uids: Vec::new(),
                     cgroups: Vec::new(),
                     container_ids: Vec::new(),
+                    interface: None,
+                    interface_unavailable: Default::default(),
                     action,
                 });
             }

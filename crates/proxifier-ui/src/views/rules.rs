@@ -16,13 +16,20 @@ use crate::views::ProxifierApp;
 
 /// Default widths (px) for the 8 columns in the Rules table:
 /// #, ON, Name, Apps/Scope, Target Hosts, Ports, Action, Actions.
-pub const DEFAULT_COL_WIDTHS: [f32; 8] = [38.0, 56.0, 165.0, 165.0, 240.0, 90.0, 135.0, 180.0];
+pub const DEFAULT_COL_WIDTHS: [f32; 8] = [38.0, 56.0, 165.0, 165.0, 240.0, 90.0, 250.0, 180.0];
 
 /// Minimum widths (px) enforced while dragging column resize handles.
-pub const MIN_COL_WIDTHS: [f32; 8] = [30.0, 48.0, 80.0, 80.0, 100.0, 56.0, 80.0, 155.0];
+pub const MIN_COL_WIDTHS: [f32; 8] = [30.0, 48.0, 80.0, 80.0, 100.0, 56.0, 140.0, 155.0];
 
 const RESIZE_HANDLE_W: f32 = 6.0;
 const ROW_H_PAD: f32 = 24.0; // px_3 on left + right
+
+fn action_label(label: &str, interface: Option<&str>) -> String {
+    match interface {
+        Some(interface) => format!("{label} via {interface}"),
+        None => label.to_string(),
+    }
+}
 
 fn sync_action_selects(
     app: &mut ProxifierApp,
@@ -31,12 +38,14 @@ fn sync_action_selects(
     cx: &mut Context<ProxifierApp>,
 ) {
     let available_actions = app.available_rule_actions();
-    let action_labels: Vec<SharedString> = available_actions
-        .iter()
-        .map(|(label, _)| SharedString::from(label.clone()))
-        .collect();
 
     for (idx, rule) in rules.iter().enumerate() {
+        let action_labels: Vec<SharedString> = available_actions
+            .iter()
+            .map(|(label, _)| {
+                SharedString::from(action_label(label, rule.interface.as_deref()))
+            })
+            .collect();
         let selected_idx = available_actions
             .iter()
             .position(|(_, action)| action == &rule.action)
@@ -59,10 +68,18 @@ fn sync_action_selects(
                         return;
                     };
                     let selected = value.to_string();
+                    let interface = this
+                        .state
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile.rules.get(idx))
+                        .and_then(|rule| rule.interface.clone());
                     let Some((_, action)) = this
                         .available_rule_actions()
                         .into_iter()
-                        .find(|(label, _)| label == &selected)
+                        .find(|(label, _)| {
+                            action_label(label, interface.as_deref()) == selected
+                        })
                     else {
                         return;
                     };

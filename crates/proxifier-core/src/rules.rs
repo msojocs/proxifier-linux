@@ -6,7 +6,10 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use proxifier_common::FastAction;
 use thiserror::Error;
 
-use crate::config::{ProfileConfig, RuleAction, RuleConfig, RuleProtocol};
+use crate::config::{
+    InterfaceUnavailableBehavior, ProfileConfig, RuleAction, RuleConfig, RuleProtocol,
+};
+use crate::proxy::EffectiveInterface;
 
 #[derive(Debug, Error)]
 pub enum RuleError {
@@ -50,6 +53,25 @@ pub struct MatchContext<'a> {
 pub struct RuleMatch {
     pub rule_name: String,
     pub action: RuleAction,
+    pub interface: EffectiveInterface,
+}
+
+pub fn network_interface_is_available(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(Path::new("/sys/class/net").join(name).join("flags"))
+    else {
+        return false;
+    };
+    let flags = raw.trim();
+    let flags = flags.strip_prefix("0x").unwrap_or(flags);
+    u32::from_str_radix(flags, 16).is_ok_and(|flags| flags & 0x1 != 0)
 }
 
 /// Safe kernel fast-path offload entries compiled from leading IP-only rules.
@@ -383,6 +405,8 @@ struct CompiledRule {
     cgroups: Vec<TextPattern>,
     container_ids: Vec<TextPattern>,
     action: RuleAction,
+    interface: Option<String>,
+    interface_unavailable: InterfaceUnavailableBehavior,
 }
 
 impl CompiledRule {
@@ -435,6 +459,8 @@ impl CompiledRule {
             cgroups,
             container_ids,
             action: cfg.action.clone(),
+            interface: cfg.interface.clone(),
+            interface_unavailable: cfg.interface_unavailable,
         })
     }
 
@@ -519,25 +545,49 @@ impl CompiledRuleSet {
     /// Evaluates rules strictly top-to-bottom (first match wins), with a built-in
     /// loopback protection guard unless explicitly overridden.
     pub fn evaluate(&self, ctx: &MatchContext<'_>) -> RuleMatch {
+        self.evaluate_with(ctx, network_interface_is_available)
+    }
+
+    pub fn evaluate_with(
+        &self,
+        ctx: &MatchContext<'_>,
+        interface_available: impl Fn(&str) -> bool,
+    ) -> RuleMatch {
         if is_loopback(ctx.dst_ip) {
             return RuleMatch {
                 rule_name: "Localhost (Built-in)".to_string(),
                 action: RuleAction::Direct,
+                interface: EffectiveInterface::Inherit,
             };
         }
 
         for rule in &self.rules {
-            if rule.matches(ctx) {
-                return RuleMatch {
-                    rule_name: rule.name.clone(),
-                    action: rule.action.clone(),
-                };
+            if !rule.matches(ctx) {
+                continue;
             }
+            let interface = match rule.interface.as_deref() {
+                None => EffectiveInterface::Inherit,
+                Some(name) if interface_available(name) => {
+                    EffectiveInterface::Bind(name.to_string())
+                }
+                Some(_) => match rule.interface_unavailable {
+                    InterfaceUnavailableBehavior::UseSystemDefault => {
+                        EffectiveInterface::SystemDefault
+                    }
+                    InterfaceUnavailableBehavior::IgnoreRule => continue,
+                },
+            };
+            return RuleMatch {
+                rule_name: rule.name.clone(),
+                action: rule.action.clone(),
+                interface,
+            };
         }
 
         RuleMatch {
             rule_name: "Default".to_string(),
             action: self.default_action.clone(),
+            interface: EffectiveInterface::Inherit,
         }
     }
 
@@ -573,6 +623,7 @@ impl CompiledRuleSet {
                 || !rule.uids.is_empty()
                 || !rule.cgroups.is_empty()
                 || !rule.container_ids.is_empty()
+                || rule.interface.is_some()
                 || rule.hosts.is_empty()
             {
                 all_rules_offloaded = false;
@@ -709,6 +760,7 @@ type = "direct"
             container_id: None,
         });
         assert_eq!(m.rule_name, "UDP QUIC via Chain");
+        assert_eq!(m.interface, EffectiveInterface::Inherit);
         assert_eq!(
             m.action,
             RuleAction::Chain {
@@ -821,6 +873,103 @@ type = "direct"
         });
         assert_eq!(m3.rule_name, "UID Range Block");
         assert_eq!(m3.action, RuleAction::Block);
+    }
+
+    fn any_context() -> MatchContext<'static> {
+        MatchContext {
+            app_name: "curl",
+            exe_path: None,
+            dst_ip: "93.184.216.34".parse().unwrap(),
+            dst_host: None,
+            dst_port: 443,
+            protocol: RuleProtocol::Tcp,
+            uid: Some(1000),
+            cgroup_path: None,
+            container_id: None,
+        }
+    }
+
+    #[test]
+    fn evaluates_interface_binding_and_system_default_fallback() {
+        let profile = ProfileConfig::from_toml_str(
+            r#"
+[[rules]]
+name = "VPN Block"
+interface = "wg0"
+action = { type = "block" }
+"#,
+        )
+        .unwrap();
+        let compiled = CompiledRuleSet::compile(&profile).unwrap();
+
+        let up = compiled.evaluate_with(&any_context(), |_| true);
+        assert_eq!(up.rule_name, "VPN Block");
+        assert_eq!(up.action, RuleAction::Block);
+        assert_eq!(up.interface, EffectiveInterface::Bind("wg0".into()));
+
+        let down = compiled.evaluate_with(&any_context(), |_| false);
+        assert_eq!(down.rule_name, "VPN Block");
+        assert_eq!(down.action, RuleAction::Block);
+        assert_eq!(down.interface, EffectiveInterface::SystemDefault);
+    }
+
+    #[test]
+    fn unavailable_interface_can_ignore_rule_and_continue() {
+        let mut profile = ProfileConfig::from_toml_str(
+            r#"
+[[rules]]
+name = "VPN Only"
+interface = "wg0"
+interface_unavailable = "ignore_rule"
+action = { type = "block" }
+
+[[rules]]
+name = "Next Rule"
+action = { type = "direct" }
+"#,
+        )
+        .unwrap();
+        let compiled = CompiledRuleSet::compile(&profile).unwrap();
+
+        let down = compiled.evaluate_with(&any_context(), |_| false);
+        assert_eq!(down.rule_name, "Next Rule");
+        assert_eq!(down.interface, EffectiveInterface::Inherit);
+        let up = compiled.evaluate_with(&any_context(), |_| true);
+        assert_eq!(up.rule_name, "VPN Only");
+        assert_eq!(up.interface, EffectiveInterface::Bind("wg0".into()));
+
+        profile.rules.truncate(1);
+        let compiled = CompiledRuleSet::compile(&profile).unwrap();
+        let down = compiled.evaluate_with(&any_context(), |_| false);
+        assert_eq!(down.rule_name, "Default");
+        assert_eq!(down.action, RuleAction::Direct);
+        assert_eq!(down.interface, EffectiveInterface::Inherit);
+    }
+
+    #[test]
+    fn interface_rules_are_not_offloaded_to_kernel() {
+        for action in ["direct", "block"] {
+            let profile = ProfileConfig::from_toml_str(&format!(
+                r#"
+[[rules]]
+name = "Interface Rule"
+target_hosts = ["10.0.0.0/8"]
+interface = "wg0"
+action = {{ type = "{action}" }}
+
+[[rules]]
+name = "Plain CIDR"
+target_hosts = ["192.168.0.0/16"]
+action = {{ type = "direct" }}
+"#
+            ))
+            .unwrap();
+            let compiled = CompiledRuleSet::compile(&profile).unwrap();
+            let plan = compiled.build_kernel_offload_plan();
+            assert!(plan.v4_cidrs.is_empty());
+            assert_eq!(plan.default_fast_action, FastAction::InspectInUserspace);
+        }
+        assert!(!network_interface_is_available("definitely-missing0"));
     }
 
     #[test]

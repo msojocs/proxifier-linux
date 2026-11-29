@@ -26,7 +26,8 @@ use gpui_kit::{
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{
-    ProxyChainMember, ProxyChainType, ProxyProtocol, RuleAction, RuleConfig,
+    InterfaceUnavailableBehavior, ProxyChainMember, ProxyChainType, ProxyProtocol, RuleAction,
+    RuleConfig,
 };
 
 use crate::i18n::Lang;
@@ -74,6 +75,14 @@ pub fn parse_nic_selection(selected: Option<&SharedString>) -> Option<String> {
     }
 }
 
+fn interface_unavailable_options(lang: Lang) -> SearchableVec<SharedString> {
+    vec![
+        SharedString::from(lang.t("使用系统默认网卡", "Use system default NIC")),
+        SharedString::from(lang.t("忽略规则", "Ignore rule")),
+    ]
+    .into()
+}
+
 pub struct ProxifierApp {
     pub state: UiState,
     pub bridge: IpcBridgeHandle,
@@ -116,6 +125,9 @@ pub struct ProxifierApp {
     pub new_rule_cgroups: Entity<InputState>,
     pub new_rule_containers: Entity<InputState>,
     pub new_rule_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub show_rule_advanced: bool,
+    pub new_rule_iface_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub new_rule_iface_unavailable_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub default_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub _default_action_subscription: Subscription,
     pub rule_action_selects: Vec<Entity<SelectState<SearchableVec<SharedString>>>>,
@@ -209,6 +221,23 @@ impl ProxifierApp {
             let items: SearchableVec<SharedString> =
                 vec![SharedString::from("Direct"), SharedString::from("Block")].into();
             SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let new_rule_iface_select = cx.new(|cx| {
+            let (items, selected) = nic_select_options(initial_lang, None);
+            SelectState::new(
+                items,
+                Some(IndexPath::default().row(selected)),
+                window,
+                cx,
+            )
+        });
+        let new_rule_iface_unavailable_select = cx.new(|cx| {
+            SelectState::new(
+                interface_unavailable_options(initial_lang),
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
         });
         let default_action_select = cx.new(|cx| {
             let items: SearchableVec<SharedString> =
@@ -376,6 +405,9 @@ impl ProxifierApp {
             new_rule_cgroups,
             new_rule_containers,
             new_rule_action_select,
+            show_rule_advanced: false,
+            new_rule_iface_select,
+            new_rule_iface_unavailable_select,
             default_action_select,
             _default_action_subscription: default_action_subscription,
             rule_action_selects: Vec::new(),
@@ -589,6 +621,8 @@ impl ProxifierApp {
                     uids: Vec::new(),
                     cgroups: Vec::new(),
                     container_ids: Vec::new(),
+                    interface: None,
+                    interface_unavailable: Default::default(),
                     action,
                 },
             );
@@ -611,6 +645,30 @@ impl ProxifierApp {
                 .and_then(|p| p.rules.get(idx))
                 .cloned()
         {
+            self.show_rule_advanced = rule.interface.is_some();
+            let (iface_items, iface_selected) =
+                nic_select_options(self.lang, rule.interface.as_deref());
+            self.new_rule_iface_select.update(cx, |state, cx| {
+                state.set_items(iface_items, window, cx);
+                state.set_selected_index(
+                    Some(IndexPath::default().row(iface_selected)),
+                    window,
+                    cx,
+                );
+            });
+            let unavailable_idx = match rule.interface_unavailable {
+                InterfaceUnavailableBehavior::UseSystemDefault => 0,
+                InterfaceUnavailableBehavior::IgnoreRule => 1,
+            };
+            self.new_rule_iface_unavailable_select
+                .update(cx, |state, cx| {
+                    state.set_items(interface_unavailable_options(self.lang), window, cx);
+                    state.set_selected_index(
+                        Some(IndexPath::default().row(unavailable_idx)),
+                        window,
+                        cx,
+                    );
+                });
             self.new_rule_name
                 .update(cx, |s, cx| s.set_value(rule.name, window, cx));
             self.new_rule_apps.update(cx, |s, cx| {
@@ -635,6 +693,25 @@ impl ProxifierApp {
                 .position(|(_, a)| a == &rule.action)
                 .unwrap_or(0)
         } else {
+            self.show_rule_advanced = false;
+            let (iface_items, iface_selected) = nic_select_options(self.lang, None);
+            self.new_rule_iface_select.update(cx, |state, cx| {
+                state.set_items(iface_items, window, cx);
+                state.set_selected_index(
+                    Some(IndexPath::default().row(iface_selected)),
+                    window,
+                    cx,
+                );
+            });
+            self.new_rule_iface_unavailable_select
+                .update(cx, |state, cx| {
+                    state.set_items(interface_unavailable_options(self.lang), window, cx);
+                    state.set_selected_index(
+                        Some(IndexPath::default().row(0)),
+                        window,
+                        cx,
+                    );
+                });
             self.new_rule_name
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_rule_apps

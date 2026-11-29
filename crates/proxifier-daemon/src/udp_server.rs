@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use proxifier_common::PROXIFIER_SO_MARK;
 use proxifier_core::config::{ProfileConfig, ProxyProtocol, RuleAction, RuleProtocol};
 use proxifier_core::proxy::{
-    bind_udp_with_options, decode_ebpf_addr, Socks5UdpSession, TargetAddr,
+    EffectiveInterface, Socks5UdpSession, TargetAddr, bind_udp_with_options, decode_ebpf_addr,
 };
 use proxifier_core::rules::MatchContext;
 use proxifier_ipc::{ConnectionSnapshot, ConnectionStatus, DaemonEvent};
@@ -259,6 +259,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         let ctx_clone = Arc::clone(&ctx);
         let connect_timeout = Duration::from_secs(rt.profile.daemon.connect_timeout_secs);
         let outbound_iface = rt.profile.daemon.outbound_interface.clone();
+        let rule_interface = rule_match.interface.clone();
 
         tokio::spawn(async move {
             let (tx_bytes, rx_bytes, status) = run_udp_session(
@@ -268,6 +269,7 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 orig_dst,
                 udp_proxy,
                 outbound_iface,
+                rule_interface,
                 connect_timeout,
                 rx,
                 Arc::clone(&ctx_clone),
@@ -310,6 +312,7 @@ async fn run_udp_session(
     orig_dst: SocketAddr,
     udp_proxy: Option<proxifier_core::config::ProxyServerConfig>,
     outbound_iface: Option<String>,
+    rule_interface: EffectiveInterface,
     connect_timeout: Duration,
     mut rx_from_client: mpsc::Receiver<Vec<u8>>,
     ctx: Arc<DaemonContext>,
@@ -349,9 +352,10 @@ async fn run_udp_session(
     };
 
     if let Some(proxy_cfg) = udp_proxy {
-        let session = match Socks5UdpSession::establish_with_interface(
+        let session = match Socks5UdpSession::establish_with_effective_interface(
             &proxy_cfg,
             outbound_iface.as_deref(),
+            &rule_interface,
             connect_timeout,
         )
         .await
@@ -404,7 +408,7 @@ async fn run_udp_session(
     let Ok(upstream) = bind_udp_with_options(
         bind_addr,
         Some(PROXIFIER_SO_MARK),
-        outbound_iface.as_deref(),
+        rule_interface.resolve(None, outbound_iface.as_deref()),
     ) else {
         return (0, 0, ConnectionStatus::Error);
     };

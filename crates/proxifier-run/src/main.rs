@@ -246,6 +246,8 @@ pub fn insert_scoped_rule(
             uids: Vec::new(),
             cgroups: vec![format!("*{scope_name}*")],
             container_ids: Vec::new(),
+            interface: None,
+            interface_unavailable: Default::default(),
             action,
         },
     );

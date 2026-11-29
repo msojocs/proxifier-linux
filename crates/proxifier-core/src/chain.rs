@@ -12,8 +12,9 @@ use tracing::{info, warn};
 
 use crate::config::{ProfileConfig, ProxyChainConfig, ProxyChainType, ProxyServerConfig};
 use crate::proxy::{
-    connect_tcp_with_options, dial_via_proxy_with_interface, handshake_over_stream,
-    proxy_endpoint_target, resolve_proxy_addr, ProxyError, TargetAddr,
+    EffectiveInterface, ProxyError, TargetAddr, connect_tcp_with_options,
+    dial_via_proxy_with_effective_interface, handshake_over_stream, proxy_endpoint_target,
+    resolve_proxy_addr,
 };
 
 #[derive(Debug, Error)]
@@ -160,6 +161,7 @@ impl ChainManager {
         chain_id: &str,
         target: &TargetAddr,
         direct_fallback_addr: Option<SocketAddr>,
+        effective_interface: &EffectiveInterface,
     ) -> Result<ChainDialOutcome, ChainError> {
         let chain = self
             .chains
@@ -178,8 +180,13 @@ impl ChainManager {
 
         match chain.chain_type {
             ProxyChainType::Simple => {
-                self.dial_simple_chain(&enabled_members, target, per_hop_timeout)
-                    .await
+                self.dial_simple_chain(
+                    &enabled_members,
+                    target,
+                    per_hop_timeout,
+                    effective_interface,
+                )
+                .await
             }
             ProxyChainType::Redundancy => {
                 self.dial_redundancy_chain(
@@ -188,6 +195,7 @@ impl ChainManager {
                     target,
                     per_hop_timeout,
                     direct_fallback_addr,
+                    effective_interface,
                 )
                 .await
             }
@@ -198,6 +206,7 @@ impl ChainManager {
                     target,
                     per_hop_timeout,
                     direct_fallback_addr,
+                    effective_interface,
                 )
                 .await
             }
@@ -209,6 +218,7 @@ impl ChainManager {
         members: &[&crate::config::ProxyChainMember],
         target: &TargetAddr,
         hop_timeout: Duration,
+        effective_interface: &EffectiveInterface,
     ) -> Result<ChainDialOutcome, ChainError> {
         let mut hops = Vec::with_capacity(members.len());
         for m in members {
@@ -222,10 +232,10 @@ impl ChainManager {
         // Connect to the first hop with anti-loop SO_MARK and optional SO_BINDTODEVICE.
         let first = hops[0];
         let first_addr = resolve_proxy_addr(first).await?;
-        let first_iface = first
-            .interface
-            .as_deref()
-            .or(self.outbound_interface.as_deref());
+        let first_iface = effective_interface.resolve(
+            first.interface.as_deref(),
+            self.outbound_interface.as_deref(),
+        );
         let mut stream = connect_tcp_with_options(
             first_addr,
             Some(PROXIFIER_SO_MARK),
@@ -259,6 +269,7 @@ impl ChainManager {
         target: &TargetAddr,
         hop_timeout: Duration,
         direct_fallback_addr: Option<SocketAddr>,
+        effective_interface: &EffectiveInterface,
     ) -> Result<ChainDialOutcome, ChainError> {
         // Order: healthy members first (preserving priority order), then failed members as last resort.
         let mut ordered: Vec<&ProxyServerConfig> = Vec::with_capacity(members.len());
@@ -277,8 +288,15 @@ impl ChainManager {
         }
         ordered.extend(failed_tail);
 
-        self.try_ordered_candidates(chain, &ordered, target, hop_timeout, direct_fallback_addr)
-            .await
+        self.try_ordered_candidates(
+            chain,
+            &ordered,
+            target,
+            hop_timeout,
+            direct_fallback_addr,
+            effective_interface,
+        )
+        .await
     }
 
     async fn dial_load_balancing_chain(
@@ -288,6 +306,7 @@ impl ChainManager {
         target: &TargetAddr,
         hop_timeout: Duration,
         direct_fallback_addr: Option<SocketAddr>,
+        effective_interface: &EffectiveInterface,
     ) -> Result<ChainDialOutcome, ChainError> {
         // Build weighted slot list of healthy members (falling back to all enabled if all failed).
         let mut healthy_slots: Vec<&ProxyServerConfig> = Vec::new();
@@ -333,8 +352,15 @@ impl ChainManager {
             all_proxies
         };
 
-        self.try_ordered_candidates(chain, &ordered, target, hop_timeout, direct_fallback_addr)
-            .await
+        self.try_ordered_candidates(
+            chain,
+            &ordered,
+            target,
+            hop_timeout,
+            direct_fallback_addr,
+            effective_interface,
+        )
+        .await
     }
 
     async fn try_ordered_candidates(
@@ -344,13 +370,15 @@ impl ChainManager {
         target: &TargetAddr,
         hop_timeout: Duration,
         direct_fallback_addr: Option<SocketAddr>,
+        effective_interface: &EffectiveInterface,
     ) -> Result<ChainDialOutcome, ChainError> {
         let mut last_error = String::from("no candidates attempted");
         for proxy in candidates {
-            match dial_via_proxy_with_interface(
+            match dial_via_proxy_with_effective_interface(
                 proxy,
                 target,
                 self.outbound_interface.as_deref(),
+                effective_interface,
                 hop_timeout,
             )
             .await
@@ -390,7 +418,7 @@ impl ChainManager {
                 let stream = connect_tcp_with_options(
                     addr,
                     Some(PROXIFIER_SO_MARK),
-                    self.outbound_interface.as_deref(),
+                    effective_interface.resolve(None, self.outbound_interface.as_deref()),
                     hop_timeout,
                 )
                 .await?;
@@ -578,7 +606,12 @@ members = [
 
         let mgr = ChainManager::from_profile(&profile);
         let mut out = mgr
-            .dial_chain("two-hop", &TargetAddr::Socket(target_addr), None)
+            .dial_chain(
+                "two-hop",
+                &TargetAddr::Socket(target_addr),
+                None,
+                &EffectiveInterface::Inherit,
+            )
             .await
             .unwrap();
         assert_eq!(out.via, "hop1 -> hop2");
@@ -637,7 +670,12 @@ members = [
 
         let mgr = ChainManager::from_profile(&profile);
         let out = mgr
-            .dial_chain("ha", &TargetAddr::Socket(target_addr), None)
+            .dial_chain(
+                "ha",
+                &TargetAddr::Socket(target_addr),
+                None,
+                &EffectiveInterface::Inherit,
+            )
             .await
             .unwrap();
         assert_eq!(out.via, "ha (backup)");
@@ -650,6 +688,7 @@ members = [
                 "all-dead-fallback",
                 &TargetAddr::Socket(target_addr),
                 Some(target_addr),
+                &EffectiveInterface::Inherit,
             )
             .await
             .unwrap();
@@ -691,11 +730,21 @@ members = [
 
         let mgr = ChainManager::from_profile(&profile);
         let o1 = mgr
-            .dial_chain("pool", &TargetAddr::Socket(target_addr), None)
+            .dial_chain(
+                "pool",
+                &TargetAddr::Socket(target_addr),
+                None,
+                &EffectiveInterface::Inherit,
+            )
             .await
             .unwrap();
         let o2 = mgr
-            .dial_chain("pool", &TargetAddr::Socket(target_addr), None)
+            .dial_chain(
+                "pool",
+                &TargetAddr::Socket(target_addr),
+                None,
+                &EffectiveInterface::Inherit,
+            )
             .await
             .unwrap();
         assert_ne!(o1.via, o2.via);

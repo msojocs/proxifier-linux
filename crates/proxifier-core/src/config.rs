@@ -359,6 +359,14 @@ pub enum RuleAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceUnavailableBehavior {
+    #[default]
+    UseSystemDefault,
+    IgnoreRule,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleConfig {
     pub name: String,
@@ -385,6 +393,12 @@ pub struct RuleConfig {
     /// Container ID patterns (prefix or glob, e.g. `"a1b2c3*"`; empty = Any).
     #[serde(default)]
     pub container_ids: Vec<String>,
+    /// Optional per-rule outbound interface (`SO_BINDTODEVICE`).
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// Behavior when the selected interface is missing or administratively down.
+    #[serde(default)]
+    pub interface_unavailable: InterfaceUnavailableBehavior,
     pub action: RuleAction,
 }
 
@@ -480,6 +494,22 @@ impl ProfileConfig {
         check_action(&self.default_action, "default_action")?;
         for rule in &self.rules {
             check_action(&rule.action, &format!("rule '{}'", rule.name))?;
+            if let Some(interface) = &rule.interface {
+                let valid = !interface.is_empty()
+                    && interface.len() <= 15
+                    && interface == interface.trim()
+                    && interface != "."
+                    && interface != ".."
+                    && !interface
+                        .chars()
+                        .any(|c| c == '/' || c == '\0' || c.is_whitespace());
+                if !valid {
+                    return Err(ConfigError::Validation(format!(
+                        "rule '{}' has invalid interface name '{}'",
+                        rule.name, interface
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -549,6 +579,74 @@ type = "direct"
         assert_eq!(cfg.chains.len(), 1);
         assert_eq!(cfg.rules.len(), 1);
         assert_eq!(cfg.dns.mode, DnsMode::Proxy);
+        assert_eq!(cfg.rules[0].interface, None);
+        assert_eq!(
+            cfg.rules[0].interface_unavailable,
+            InterfaceUnavailableBehavior::UseSystemDefault
+        );
+    }
+
+    #[test]
+    fn round_trips_advanced_rule_interface_settings() {
+        let raw = r#"
+[[rules]]
+name = "Work VPN"
+interface = "wg0"
+interface_unavailable = "ignore_rule"
+action = { type = "direct" }
+"#;
+        let cfg = ProfileConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.rules[0].interface.as_deref(), Some("wg0"));
+        assert_eq!(
+            cfg.rules[0].interface_unavailable,
+            InterfaceUnavailableBehavior::IgnoreRule
+        );
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed = ProfileConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.rules[0].interface.as_deref(), Some("wg0"));
+        assert_eq!(
+            reparsed.rules[0].interface_unavailable,
+            InterfaceUnavailableBehavior::IgnoreRule
+        );
+
+        let legacy: RuleConfig = serde_json::from_value(serde_json::json!({
+            "name": "Legacy",
+            "action": { "type": "direct" }
+        }))
+        .unwrap();
+        assert_eq!(legacy.interface, None);
+        assert_eq!(
+            legacy.interface_unavailable,
+            InterfaceUnavailableBehavior::UseSystemDefault
+        );
+    }
+
+    #[test]
+    fn validates_rule_interface_names_without_requiring_availability() {
+        let raw = r#"
+[[rules]]
+name = "VPN"
+interface = "missing0"
+action = { type = "direct" }
+"#;
+        let cfg = ProfileConfig::from_toml_str(raw).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        for invalid in [
+            "",
+            " eth0",
+            "eth0 ",
+            "eth/0",
+            ".",
+            "..",
+            "abcdefghijklmnop",
+            "eth 0",
+        ] {
+            let mut cfg = cfg.clone();
+            cfg.rules[0].interface = Some(invalid.to_string());
+            assert!(cfg.validate().is_err(), "accepted interface '{invalid}'");
+        }
     }
 
     #[test]

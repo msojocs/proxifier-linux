@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use proxifier_common::PROXIFIER_SO_MARK;
 use proxifier_core::config::{ProfileConfig, RuleAction, RuleProtocol};
 use proxifier_core::proxy::{
-    connect_tcp_with_options, decode_ebpf_addr, dial_via_proxy_with_interface, TargetAddr,
+    TargetAddr, connect_tcp_with_options, decode_ebpf_addr,
+    dial_via_proxy_with_effective_interface,
 };
 use proxifier_core::rules::MatchContext;
 use proxifier_core::sniff::peek_stream_hostname;
@@ -257,7 +258,7 @@ async fn handle_connection(
             let s = connect_tcp_with_options(
                 direct_addr,
                 Some(PROXIFIER_SO_MARK),
-                default_iface,
+                rule_match.interface.resolve(None, default_iface),
                 connect_timeout,
             )
             .await?;
@@ -268,10 +269,11 @@ async fn handle_connection(
                 .profile
                 .find_proxy(proxy_id)
                 .with_context(|| format!("proxy '{proxy_id}' not found in active profile"))?;
-            let s = dial_via_proxy_with_interface(
+            let s = dial_via_proxy_with_effective_interface(
                 proxy_cfg,
                 &proxy_target,
                 default_iface,
+                &rule_match.interface,
                 connect_timeout,
             )
             .await?;
@@ -282,7 +284,12 @@ async fn handle_connection(
                 (!is_fake_ip && !rt.profile.daemon.leak_prevention).then_some(orig_dst);
             let outcome = rt
                 .chains
-                .dial_chain(chain_id, &proxy_target, direct_fallback)
+                .dial_chain(
+                    chain_id,
+                    &proxy_target,
+                    direct_fallback,
+                    &rule_match.interface,
+                )
                 .await?;
             Ok((outcome.stream, outcome.via))
         }

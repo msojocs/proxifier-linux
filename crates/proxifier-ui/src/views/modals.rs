@@ -13,14 +13,14 @@ use gpui_kit::{
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{
-    ProxyAuthConfig, ProxyChainConfig, ProxyChainMember, ProxyChainType, ProxyProtocol,
-    ProxyServerConfig, RuleAction, RuleConfig, RuleProtocol,
+    InterfaceUnavailableBehavior, ProxyAuthConfig, ProxyChainConfig, ProxyChainMember,
+    ProxyChainType, ProxyProtocol, ProxyServerConfig, RuleAction, RuleConfig, RuleProtocol,
 };
 use proxifier_core::ppx::import_ppx_file;
 
 use crate::ipc_bridge::UiCommand;
 use crate::state::{scan_running_apps, ActiveModal, NotificationKind};
-use crate::views::ProxifierApp;
+use crate::views::{parse_nic_selection, ProxifierApp};
 
 fn split_semicolon(raw: &str) -> Vec<String> {
     raw.split([';', ','])
@@ -343,6 +343,72 @@ fn render_rule_editor_body(
                 ),
         )
         .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex().child(
+                        Button::new("modal-rule-advanced-toggle")
+                            .cursor_pointer()
+                            .xsmall()
+                            .ghost()
+                            .label(if app.show_rule_advanced {
+                                lang.t("▾ 高级选项", "▾ Advanced Options")
+                            } else {
+                                lang.t("▸ 高级选项", "▸ Advanced Options")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_rule_advanced = !this.show_rule_advanced;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(app.show_rule_advanced, |el| {
+                    el.child(
+                        v_flex()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lang.t("出站网卡:", "Outbound NIC:")),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Select::new(&app.new_rule_iface_select).small(),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lang.t("网卡未启用:", "When NIC is down:")),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Select::new(&app.new_rule_iface_unavailable_select)
+                                                .small(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                }),
+        )
+        .child(
             h_flex()
                 .w_full()
                 .pt_2()
@@ -399,6 +465,23 @@ fn render_rule_editor_body(
                                 })
                                 .unwrap_or(RuleAction::Direct);
 
+                            let interface = parse_nic_selection(
+                                this.new_rule_iface_select.read(cx).selected_value(),
+                            );
+                            let unavailable_idx = this
+                                .new_rule_iface_unavailable_select
+                                .read(cx)
+                                .selected_index(cx)
+                                .map(|index| index.row)
+                                .unwrap_or(0);
+                            let interface_unavailable = if interface.is_some()
+                                && unavailable_idx == 1
+                            {
+                                InterfaceUnavailableBehavior::IgnoreRule
+                            } else {
+                                InterfaceUnavailableBehavior::UseSystemDefault
+                            };
+
                             let existing_enabled = edit_idx
                                 .and_then(|i| this.state.profile.as_ref()?.rules.get(i))
                                 .map(|r| r.enabled)
@@ -418,6 +501,8 @@ fn render_rule_editor_body(
                                 uids: split_semicolon(&uids_raw),
                                 cgroups: split_semicolon(&cgroups_raw),
                                 container_ids: split_semicolon(&containers_raw),
+                                interface,
+                                interface_unavailable,
                                 action,
                             };
 

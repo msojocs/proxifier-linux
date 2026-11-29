@@ -34,6 +34,28 @@ pub enum ProxyError {
     Udp(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EffectiveInterface {
+    #[default]
+    Inherit,
+    Bind(String),
+    SystemDefault,
+}
+
+impl EffectiveInterface {
+    pub fn resolve<'a>(
+        &'a self,
+        proxy_interface: Option<&'a str>,
+        default_interface: Option<&'a str>,
+    ) -> Option<&'a str> {
+        match self {
+            Self::Inherit => proxy_interface.or(default_interface),
+            Self::Bind(interface) => Some(interface),
+            Self::SystemDefault => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAddr {
     Socket(SocketAddr),
@@ -240,8 +262,25 @@ pub async fn dial_via_proxy_with_interface(
     default_interface: Option<&str>,
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
+    dial_via_proxy_with_effective_interface(
+        proxy,
+        target,
+        default_interface,
+        &EffectiveInterface::Inherit,
+        connect_timeout,
+    )
+    .await
+}
+
+pub async fn dial_via_proxy_with_effective_interface(
+    proxy: &ProxyServerConfig,
+    target: &TargetAddr,
+    default_interface: Option<&str>,
+    effective_interface: &EffectiveInterface,
+    connect_timeout: Duration,
+) -> Result<TcpStream, ProxyError> {
     let proxy_addr = resolve_proxy_addr(proxy).await?;
-    let iface = proxy.interface.as_deref().or(default_interface);
+    let iface = effective_interface.resolve(proxy.interface.as_deref(), default_interface);
     let stream =
         connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
             .await?;
@@ -457,6 +496,21 @@ impl Socks5UdpSession {
         default_interface: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Self, ProxyError> {
+        Self::establish_with_effective_interface(
+            proxy,
+            default_interface,
+            &EffectiveInterface::Inherit,
+            connect_timeout,
+        )
+        .await
+    }
+
+    pub async fn establish_with_effective_interface(
+        proxy: &ProxyServerConfig,
+        default_interface: Option<&str>,
+        effective_interface: &EffectiveInterface,
+        connect_timeout: Duration,
+    ) -> Result<Self, ProxyError> {
         if proxy.protocol != ProxyProtocol::Socks5 {
             return Err(ProxyError::Udp(format!(
                 "proxy '{}' protocol {:?} does not support UDP ASSOCIATE (requires SOCKS5)",
@@ -465,7 +519,7 @@ impl Socks5UdpSession {
         }
 
         let proxy_addr = resolve_proxy_addr(proxy).await?;
-        let iface = proxy.interface.as_deref().or(default_interface);
+        let iface = effective_interface.resolve(proxy.interface.as_deref(), default_interface);
         let mut control =
             connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
                 .await?;
@@ -761,6 +815,27 @@ pub fn decode_ebpf_addr(family: u8, ip_bytes: [u8; 16], port: u16) -> Option<Soc
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn resolves_rule_interface_precedence_and_system_default() {
+        assert_eq!(
+            EffectiveInterface::Inherit.resolve(Some("proxy0"), Some("global0")),
+            Some("proxy0")
+        );
+        assert_eq!(
+            EffectiveInterface::Inherit.resolve(None, Some("global0")),
+            Some("global0")
+        );
+        assert_eq!(
+            EffectiveInterface::Bind("rule0".into())
+                .resolve(Some("proxy0"), Some("global0")),
+            Some("rule0")
+        );
+        assert_eq!(
+            EffectiveInterface::SystemDefault.resolve(Some("proxy0"), Some("global0")),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn socks5_handshake_with_auth_and_relay() {
