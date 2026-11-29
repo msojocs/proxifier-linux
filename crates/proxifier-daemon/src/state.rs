@@ -128,7 +128,20 @@ struct RegistryInner {
     history: VecDeque<ConnectionSnapshot>,
     kill_handles: HashMap<u64, oneshot::Sender<()>>,
     cookie_to_id: HashMap<u64, u64>,
+    id_to_cookie: HashMap<u64, u64>,
     cookie_last_seen: HashMap<u64, Instant>,
+}
+
+pub enum KillOutcome {
+    NotFound,
+    Userspace,
+    KernelCookie {
+        cookie: u64,
+        tx_bytes: u64,
+        rx_bytes: u64,
+        app_name: String,
+        target: String,
+    },
 }
 
 /// Thread-safe registry tracking active & recent connections (both userspace-relayed
@@ -149,6 +162,7 @@ impl ConnectionRegistry {
                 history: VecDeque::with_capacity(256),
                 kill_handles: HashMap::new(),
                 cookie_to_id: HashMap::new(),
+                id_to_cookie: HashMap::new(),
                 cookie_last_seen: HashMap::new(),
             }),
         }
@@ -175,6 +189,7 @@ impl ConnectionRegistry {
             && cookie != 0
         {
             inner.cookie_to_id.insert(cookie, id);
+            inner.id_to_cookie.insert(id, cookie);
             inner.cookie_last_seen.insert(cookie, Instant::now());
         }
     }
@@ -239,6 +254,7 @@ impl ConnectionRegistry {
     ) -> Option<(u64, u64, u64, u64)> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         let id = inner.cookie_to_id.remove(&cookie)?;
+        inner.id_to_cookie.remove(&id);
         inner.cookie_last_seen.remove(&cookie);
         inner.kill_handles.remove(&id);
         let mut started_at_ms = now_ms();
@@ -278,6 +294,7 @@ impl ConnectionRegistry {
         let mut closed = Vec::with_capacity(expired_cookies.len());
         for (cookie, id) in expired_cookies {
             inner.cookie_to_id.remove(&cookie);
+            inner.id_to_cookie.remove(&id);
             inner.cookie_last_seen.remove(&cookie);
             inner.kill_handles.remove(&id);
             if let Some(mut conn) = inner.active.remove(&id) {
@@ -294,13 +311,42 @@ impl ConnectionRegistry {
         closed
     }
 
-    pub fn kill(&self, id: u64) -> bool {
+    pub fn kill(&self, id: u64) -> KillOutcome {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         if let Some(tx) = inner.kill_handles.remove(&id) {
             let _ = tx.send(());
-            return true;
+            return KillOutcome::Userspace;
         }
-        false
+        if let Some(cookie) = inner.id_to_cookie.remove(&id) {
+            inner.cookie_to_id.remove(&cookie);
+            inner.cookie_last_seen.remove(&cookie);
+            let (tx_bytes, rx_bytes, app_name, target) =
+                if let Some(mut conn) = inner.active.remove(&id) {
+                    let tx = conn.tx_bytes;
+                    let rx = conn.rx_bytes;
+                    let app = conn.app_name.clone();
+                    let tgt = match conn.dst_host.as_deref() {
+                        Some(h) => format!("{h}:{}", conn.dst_port),
+                        None => format!("{}:{}", conn.dst_ip, conn.dst_port),
+                    };
+                    conn.status = ConnectionStatus::Closed;
+                    if inner.history.len() >= MAX_HISTORY_CONNS {
+                        inner.history.pop_front();
+                    }
+                    inner.history.push_back(conn);
+                    (tx, rx, app, tgt)
+                } else {
+                    (0, 0, String::new(), String::new())
+                };
+            return KillOutcome::KernelCookie {
+                cookie,
+                tx_bytes,
+                rx_bytes,
+                app_name,
+                target,
+            };
+        }
+        KillOutcome::NotFound
     }
 
     pub fn list(&self) -> Vec<ConnectionSnapshot> {

@@ -239,6 +239,27 @@ impl EbpfRuntime {
         }
     }
 
+    /// Disconnects a kernel-fast-path socket by inserting its `sock_cookie` into `KILLED_COOKIES`
+    /// so `cgroup_skb_egress`/`cgroup_skb_ingress` drop all further packets for that socket.
+    pub fn kill_socket_cookie(&self, cookie: u64) {
+        if cookie == 0 {
+            return;
+        }
+        let Ok(mut ebpf) = self.ebpf.lock() else {
+            return;
+        };
+        if let Some(map) = ebpf.map_mut("KILLED_COOKIES")
+            && let Ok(mut killed) = BpfHashMap::<_, u64, u8>::try_from(map)
+        {
+            let _ = killed.insert(cookie, 1, 0);
+        }
+        if let Some(map) = ebpf.map_mut("DIRECT_STATS")
+            && let Ok(mut stats) = BpfHashMap::<_, u64, proxifier_common::DirectSocketStats>::try_from(map)
+        {
+            let _ = stats.remove(&cookie);
+        }
+    }
+
     /// Gracefully pauses interception in kernel space before process teardown.
     pub fn disable_interception(&self) {
         let mut ebpf = self.ebpf.lock().expect("ebpf lock poisoned");

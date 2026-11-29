@@ -208,8 +208,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 Tag::color(ColorName::Red).xsmall().child("Error")
                             }
                         };
-                        let is_killable =
-                            conn.status == ConnectionStatus::Active && !conn.kernel_fast_path;
+                        let is_killable = conn.status == ConnectionStatus::Active;
                         let can_stop_process = pid > 1 && pid != self_pid;
                         let menu_app_disconnect = app_entity.clone();
                         let menu_app_stop = app_entity.clone();

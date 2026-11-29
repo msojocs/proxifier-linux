@@ -83,6 +83,11 @@ static TUPLE_TO_META: LruHashMap<TupleKey, ConnMeta> = LruHashMap::with_max_entr
 #[map]
 static DIRECT_STATS: LruHashMap<u64, DirectSocketStats> = LruHashMap::with_max_entries(65536, 0);
 
+/// Socket cookies explicitly disconnected by the user (`KillConnection`).
+/// `cgroup_skb_egress` and `cgroup_skb_ingress` drop all packets for these sockets.
+#[map]
+static KILLED_COOKIES: LruHashMap<u64, u8> = LruHashMap::with_max_entries(4096, 0);
+
 /// High-throughput kernel-to-userspace telemetry ring buffer.
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
@@ -926,6 +931,7 @@ fn try_sock_ops(ctx: SockOpsContext) -> Result<(), i64> {
                 let _ = DIRECT_STATS.remove(&cookie);
             }
             let _ = SOCK_COOKIE_META.remove(&cookie);
+            let _ = KILLED_COOKIES.remove(&cookie);
         }
     }
 
@@ -1000,14 +1006,26 @@ fn try_getsockopt(ctx: SockoptContext) -> Result<i32, i64> {
 
 #[cgroup_skb(egress)]
 pub fn cgroup_skb_egress(ctx: SkBuffContext) -> i32 {
+    if is_killed_socket(&ctx) {
+        return 0;
+    }
     record_direct_bytes(ctx, true);
     1
 }
 
 #[cgroup_skb(ingress)]
 pub fn cgroup_skb_ingress(ctx: SkBuffContext) -> i32 {
+    if is_killed_socket(&ctx) {
+        return 0;
+    }
     record_direct_bytes(ctx, false);
     1
+}
+
+#[inline(always)]
+fn is_killed_socket(ctx: &SkBuffContext) -> bool {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
+    cookie != 0 && unsafe { KILLED_COOKIES.get(&cookie).is_some() }
 }
 
 #[inline(always)]

@@ -367,17 +367,40 @@ async fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
         IpcRequest::ListConnections => IpcResponse::Connections {
             connections: ctx.connections.list(),
         },
-        IpcRequest::KillConnection { conn_id } => {
-            if ctx.connections.kill(conn_id) {
-                IpcResponse::Ack {
-                    message: format!("sent kill signal to connection #{conn_id}"),
+        IpcRequest::KillConnection { conn_id } => match ctx.connections.kill(conn_id) {
+            crate::state::KillOutcome::Userspace => IpcResponse::Ack {
+                message: format!("sent kill signal to connection #{conn_id}"),
+            },
+            crate::state::KillOutcome::KernelCookie {
+                cookie,
+                tx_bytes,
+                rx_bytes,
+                app_name,
+                target,
+            } => {
+                if let Some(ebpf) = ctx.ebpf.as_ref() {
+                    ebpf.kill_socket_cookie(cookie);
                 }
-            } else {
-                IpcResponse::Error {
-                    message: format!("active killable connection #{conn_id} not found"),
+                ctx.emit(proxifier_ipc::DaemonEvent::ConnectionClosed {
+                    conn_id,
+                    tx_bytes,
+                    rx_bytes,
+                    status: proxifier_ipc::ConnectionStatus::Closed,
+                });
+                if !app_name.is_empty() {
+                    ctx.push_log(
+                        "INFO",
+                        format!("{app_name} - {target} disconnected (kernel fast-path)"),
+                    );
+                }
+                IpcResponse::Ack {
+                    message: format!("disconnected kernel fast-path connection #{conn_id}"),
                 }
             }
-        }
+            crate::state::KillOutcome::NotFound => IpcResponse::Error {
+                message: format!("active killable connection #{conn_id} not found"),
+            },
+        },
         IpcRequest::ListFakeIpEntries => {
             let rt = ctx.active.load();
             IpcResponse::FakeIpEntries {

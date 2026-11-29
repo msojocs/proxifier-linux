@@ -237,10 +237,13 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                 ))
                 .child(setting_switch_row(
                     "set-handle-direct",
-                    lang.t("统计直连流量（Handle Direct Connections）", "Track Direct Connections"),
                     lang.t(
-                        "通过内核 cgroup_skb 零拷贝采集 Direct 连接的上下行字节数",
-                        "Collect zero-copy byte statistics for Direct fast-path sockets via cgroup_skb",
+                        "处理直连流量（Handle Direct Connections）",
+                        "Handle Direct Connections",
+                    ),
+                    lang.t(
+                        "通过内核 cgroup_skb 零拷贝采集 Direct 连接的上下行字节数并支持按连接断开",
+                        "Track Direct fast-path sockets via cgroup_skb with zero-copy stats and disconnect support",
                     ),
                     daemon_cfg.track_direct_stats,
                     cx.listener(|this, checked: &bool, _, cx| {
