@@ -821,8 +821,8 @@ async fn execute_command(
             }
         }
         UiCommand::ReloadProfile => match client.request(&IpcRequest::ReloadProfile).await {
-            Ok(IpcResponse::Ack { message }) => {
-                let _ = tx.send(BridgeUpdate::Ack(message));
+            Ok(IpcResponse::Ack { .. }) => {
+                // The ProfileReloaded event already provides the success notification.
                 if let Ok(snap) = fetch_full_snapshot(&socket_path).await {
                     let _ = tx.send(snap);
                 }
