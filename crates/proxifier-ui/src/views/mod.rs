@@ -24,7 +24,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, SharedString,
+    MouseMoveEvent, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
@@ -492,9 +492,21 @@ impl ProxifierApp {
             }
             BridgeUpdate::Event(ev) => {
                 let is_log = matches!(ev, proxifier_ipc::DaemonEvent::Log { .. });
+                let (follow_dock, follow_page) = if is_log {
+                    let row_h = self.log_font_size.row_height_px();
+                    (
+                        is_scroll_last_line_visible(&self.dock_log_scroll, row_h),
+                        is_uniform_list_last_line_visible(&self.logs_list_scroll, row_h),
+                    )
+                } else {
+                    (false, false)
+                };
                 self.state.apply_event(ev);
-                if is_log {
-                    self.scroll_logs_to_bottom();
+                if follow_dock {
+                    self.dock_log_scroll.scroll_to_bottom();
+                }
+                if follow_page {
+                    self.logs_list_scroll.scroll_to_bottom();
                 }
             }
             BridgeUpdate::Ack(msg) => {
@@ -560,8 +572,7 @@ impl ProxifierApp {
     fn scroll_logs_to_bottom(&self) {
         self.dock_log_scroll.scroll_to_bottom();
         if !self.state.logs.is_empty() {
-            self.logs_list_scroll
-                .scroll_to_item(self.state.logs.len().saturating_sub(1), ScrollStrategy::Bottom);
+            self.logs_list_scroll.scroll_to_bottom();
         }
     }
 
@@ -1876,5 +1887,46 @@ impl Render for ProxifierApp {
             )
             .children(modals::render_overlay(self, cx))
             .children(self.render_notifications(cx))
+    }
+}
+
+fn is_within_last_line(offset_y: f32, max_offset_y: f32, row_height: f32) -> bool {
+    if max_offset_y <= 0.0 {
+        return true;
+    }
+    (max_offset_y + offset_y) <= row_height + 4.0
+}
+
+fn is_scroll_last_line_visible(handle: &ScrollHandle, row_height: f32) -> bool {
+    let offset_y: f32 = handle.offset().y.into();
+    let max_offset_y: f32 = handle.max_offset().y.into();
+    is_within_last_line(offset_y, max_offset_y, row_height)
+}
+
+fn is_uniform_list_last_line_visible(handle: &UniformListScrollHandle, row_height: f32) -> bool {
+    let state = handle.0.borrow();
+    if state.deferred_scroll_to_item.is_some() {
+        return true;
+    }
+    let offset_y: f32 = state.base_handle.offset().y.into();
+    let max_offset_y: f32 = state.base_handle.max_offset().y.into();
+    is_within_last_line(offset_y, max_offset_y, row_height)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::is_within_last_line;
+
+    #[test]
+    fn follows_bottom_only_when_last_line_is_visible() {
+        // Content fits without overflow -> always follow
+        assert!(is_within_last_line(0.0, 0.0, 22.0));
+        // Exactly at bottom -> follow
+        assert!(is_within_last_line(-500.0, 500.0, 22.0));
+        // Last line still partially visible -> follow
+        assert!(is_within_last_line(-485.0, 500.0, 22.0));
+        // User scrolled up past the last line -> do not yank to bottom
+        assert!(!is_within_last_line(-400.0, 500.0, 22.0));
+        assert!(!is_within_last_line(0.0, 500.0, 22.0));
     }
 }
