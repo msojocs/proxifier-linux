@@ -87,7 +87,7 @@ async fn main() -> Result<()> {
     let profile = ProfileConfig::from_file(&cli.config)
         .with_context(|| format!("failed to load profile from {}", cli.config.display()))?;
     let active_runtime = ActiveRuntime::build(cli.config.clone(), profile)?;
-    let offload_plan = active_runtime.rules.build_kernel_offload_plan();
+    let offload_plan = active_runtime.build_offload_plan();
 
     info!(
         profile = %active_runtime.profile.name,

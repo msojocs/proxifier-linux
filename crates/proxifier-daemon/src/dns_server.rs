@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use proxifier_core::config::ProfileConfig;
-use proxifier_core::dns::parse_dns_question;
+use proxifier_core::dns::{extract_answer_ips, parse_dns_question};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
@@ -206,7 +206,15 @@ async fn resolve_dns_query(query: &[u8], ctx: &DaemonContext) -> Result<Vec<u8>,
         }
     }
 
-    rt.dns.handle_query_with_options(query, force_local).await
+    let resp = rt.dns.handle_query_with_options(query, force_local).await?;
+    if let Some(ebpf) = ctx.ebpf.as_ref() {
+        for (domain, ip) in extract_answer_ips(&resp) {
+            if rt.rules.domain_may_need_userspace(&domain) {
+                ebpf.add_intercept_ip(ip);
+            }
+        }
+    }
+    Ok(resp)
 }
 
 async fn udp_dns_loop(sock: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {

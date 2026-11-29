@@ -40,6 +40,11 @@ static EXEMPT_PIDS: HashMap<u32, u8> = HashMap::with_max_entries(1024, 0);
 #[map]
 static PID_FAST_POLICY: HashMap<u32, u8> = HashMap::with_max_entries(16384, 0);
 
+/// Lowercase NUL-padded process `comm` (`<= 15` bytes) -> fast policy synced from
+/// unshadowed app-only `Direct`/`Block` rules so even the first socket stays in kernel.
+#[map]
+static COMM_FAST_POLICY: HashMap<[u8; 16], u8> = HashMap::with_max_entries(1024, 0);
+
 /// Fast-path IPv4 CIDR rules (`LpmTrie`) compiled from leading IP-only rules.
 #[map]
 static FAST_CIDR_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(4096, 0);
@@ -47,6 +52,15 @@ static FAST_CIDR_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(4096, 0);
 /// Fast-path IPv6 CIDR rules (`LpmTrie`) compiled from leading IP-only rules.
 #[map]
 static FAST_CIDR_V6: LpmTrie<[u8; 16], u8> = LpmTrie::with_max_entries(4096, 0);
+
+/// Dynamic IPv4 addresses resolved by built-in DNS for domains matching non-Direct rules.
+/// Populated before DNS reply is sent so smart default-Direct mode intercepts only matching IPs.
+#[map]
+static INTERCEPT_IPS_V4: LruHashMap<u32, u8> = LruHashMap::with_max_entries(16384, 0);
+
+/// Dynamic IPv6 addresses resolved by built-in DNS for domains matching non-Direct rules.
+#[map]
+static INTERCEPT_IPS_V6: LruHashMap<[u8; 16], u8> = LruHashMap::with_max_entries(16384, 0);
 
 /// Configured IPv4 proxy endpoints exempted from interception (anti-loop).
 #[map]
@@ -155,6 +169,21 @@ fn current_comm() -> [u8; 16] {
     bpf_get_current_comm().unwrap_or([0u8; 16])
 }
 
+#[inline(always)]
+fn lowercase_comm(comm: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let b = comm[i];
+        if b == 0 {
+            break;
+        }
+        out[i] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        i += 1;
+    }
+    out
+}
+
 /// Shared IPv4 socket address redirection logic for `connect4` (TCP & connected UDP)
 /// and `sendmsg4` (unconnected UDP).
 #[inline(always)]
@@ -215,12 +244,32 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
 
     // DNS interception: catch outbound :53 AND systemd-resolved stub 127.0.0.53:53
     // before the generic loopback bypass so we preserve application PID attribution!
+    // Processes explicitly offloaded to kernel Direct (`PID_FAST_POLICY` / `COMM_FAST_POLICY`)
+    // bypass DNS interception so they always receive real IPs and never Fake-IPs.
     let is_dns_target = orig_port == DNS_PORT && cfg.intercept_dns != 0 && cfg.dns_port_v4 != 0;
     if is_dns_target && (!is_loopback_v4(orig_ip_be) || is_systemd_resolved_stub(orig_ip_be)) {
+        let comm = current_comm();
+        let explicit_direct = if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
+            matches!(
+                FastAction::from_u8(*a),
+                FastAction::DirectWithStats | FastAction::BypassSilent
+            )
+        } else {
+            let comm_key = lowercase_comm(comm);
+            unsafe { COMM_FAST_POLICY.get(&comm_key) }.is_some_and(|a| {
+                matches!(
+                    FastAction::from_u8(*a),
+                    FastAction::DirectWithStats | FastAction::BypassSilent
+                )
+            })
+        };
+        if explicit_direct {
+            return Ok(1);
+        }
+
         let uid = bpf_get_current_uid_gid() as u32;
         let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
         let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
-        let comm = current_comm();
         let mut orig_ip = [0u8; 16];
         orig_ip[0..4].copy_from_slice(&orig_ip_be.to_ne_bytes());
 
@@ -301,8 +350,17 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
         let lpm_key = LpmKey::new(32, ip_bytes);
         if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
             action = FastAction::from_u8(*a);
+        } else if unsafe { INTERCEPT_IPS_V4.get(&orig_ip_be).is_some() } {
+            action = FastAction::InspectInUserspace;
         } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
             action = FastAction::from_u8(*a);
+        } else {
+            let comm_key = lowercase_comm(comm);
+            if let Some(a) = unsafe { COMM_FAST_POLICY.get(&comm_key) } {
+                action = FastAction::from_u8(*a);
+            } else if is_foreign_netns && cfg.force_inspect_containers != 0 {
+                action = FastAction::InspectInUserspace;
+            }
         }
     }
 
@@ -329,41 +387,48 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
             Ok(0)
         }
         FastAction::DirectWithStats => {
-            if !is_sendmsg && proto == IPPROTO_TCP && cfg.track_direct_stats != 0 && cookie != 0 {
-                let now = unsafe { bpf_ktime_get_ns() };
-                let stats = DirectSocketStats {
-                    sock_cookie: cookie,
-                    cgroup_id,
-                    pid,
-                    uid,
-                    dst_ip: orig_ip,
-                    dst_port: orig_port,
-                    family: AF_INET,
-                    proto,
-                    _pad0: 0,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    last_report_ns: now,
-                    comm,
+            if cfg.track_direct_stats != 0 && cookie != 0 {
+                let should_track = if proto == IPPROTO_TCP {
+                    !is_sendmsg
+                } else {
+                    unsafe { DIRECT_STATS.get(&cookie).is_none() }
                 };
-                let _ = DIRECT_STATS.insert(&cookie, &stats, 0);
-                emit_event(KernelEvent {
-                    kind: EVENT_DIRECT_OPEN,
-                    family: AF_INET,
-                    proto,
-                    _pad0: 0,
-                    pid,
-                    uid,
-                    dst_port: orig_port,
-                    _pad1: 0,
-                    sock_cookie: cookie,
-                    cgroup_id,
-                    dst_ip: orig_ip,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    timestamp_ns: now,
-                    comm,
-                });
+                if should_track {
+                    let now = unsafe { bpf_ktime_get_ns() };
+                    let stats = DirectSocketStats {
+                        sock_cookie: cookie,
+                        cgroup_id,
+                        pid,
+                        uid,
+                        dst_ip: orig_ip,
+                        dst_port: orig_port,
+                        family: AF_INET,
+                        proto,
+                        _pad0: 0,
+                        tx_bytes: 0,
+                        rx_bytes: 0,
+                        last_report_ns: now,
+                        comm,
+                    };
+                    let _ = DIRECT_STATS.insert(&cookie, &stats, 0);
+                    emit_event(KernelEvent {
+                        kind: EVENT_DIRECT_OPEN,
+                        family: AF_INET,
+                        proto,
+                        _pad0: 0,
+                        pid,
+                        uid,
+                        dst_port: orig_port,
+                        _pad1: 0,
+                        sock_cookie: cookie,
+                        cgroup_id,
+                        dst_ip: orig_ip,
+                        tx_bytes: 0,
+                        rx_bytes: 0,
+                        timestamp_ns: now,
+                        comm,
+                    });
+                }
             }
             Ok(1)
         }
@@ -457,7 +522,7 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
         }
     }
 
-    let ip6 = sa.user_ip6;
+    let ip6 = unsafe { read_ip6_volatile(sa.user_ip6.as_ptr()) };
     let orig_port = u16::from_be(sa.user_port as u16);
 
     if is_loopback_v6(ip6) {
@@ -554,15 +619,29 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
             let lpm_key = LpmKey::new(32, ip6[3].to_ne_bytes());
             if let Some(a) = FAST_CIDR_V4.get(&lpm_key) {
                 action = FastAction::from_u8(*a);
+            } else if unsafe { INTERCEPT_IPS_V4.get(&ip6[3]).is_some() } {
+                action = FastAction::InspectInUserspace;
             } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
                 action = FastAction::from_u8(*a);
+            } else {
+                let comm_key = lowercase_comm(comm);
+                if let Some(a) = unsafe { COMM_FAST_POLICY.get(&comm_key) } {
+                    action = FastAction::from_u8(*a);
+                }
             }
         } else {
             let lpm_key = LpmKey::new(128, orig_ip_bytes);
             if let Some(a) = FAST_CIDR_V6.get(&lpm_key) {
                 action = FastAction::from_u8(*a);
+            } else if unsafe { INTERCEPT_IPS_V6.get(&orig_ip_bytes).is_some() } {
+                action = FastAction::InspectInUserspace;
             } else if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
                 action = FastAction::from_u8(*a);
+            } else {
+                let comm_key = lowercase_comm(comm);
+                if let Some(a) = unsafe { COMM_FAST_POLICY.get(&comm_key) } {
+                    action = FastAction::from_u8(*a);
+                }
             }
         }
     }
@@ -590,41 +669,48 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
             Ok(0)
         }
         FastAction::DirectWithStats => {
-            if !is_sendmsg && proto == IPPROTO_TCP && cfg.track_direct_stats != 0 && cookie != 0 {
-                let now = unsafe { bpf_ktime_get_ns() };
-                let stats = DirectSocketStats {
-                    sock_cookie: cookie,
-                    cgroup_id,
-                    pid,
-                    uid,
-                    dst_ip: orig_ip_bytes,
-                    dst_port: orig_port,
-                    family: AF_INET6,
-                    proto,
-                    _pad0: 0,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    last_report_ns: now,
-                    comm,
+            if cfg.track_direct_stats != 0 && cookie != 0 {
+                let should_track = if proto == IPPROTO_TCP {
+                    !is_sendmsg
+                } else {
+                    unsafe { DIRECT_STATS.get(&cookie).is_none() }
                 };
-                let _ = DIRECT_STATS.insert(&cookie, &stats, 0);
-                emit_event(KernelEvent {
-                    kind: EVENT_DIRECT_OPEN,
-                    family: AF_INET6,
-                    proto,
-                    _pad0: 0,
-                    pid,
-                    uid,
-                    dst_port: orig_port,
-                    _pad1: 0,
-                    sock_cookie: cookie,
-                    cgroup_id,
-                    dst_ip: orig_ip_bytes,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    timestamp_ns: now,
-                    comm,
-                });
+                if should_track {
+                    let now = unsafe { bpf_ktime_get_ns() };
+                    let stats = DirectSocketStats {
+                        sock_cookie: cookie,
+                        cgroup_id,
+                        pid,
+                        uid,
+                        dst_ip: orig_ip_bytes,
+                        dst_port: orig_port,
+                        family: AF_INET6,
+                        proto,
+                        _pad0: 0,
+                        tx_bytes: 0,
+                        rx_bytes: 0,
+                        last_report_ns: now,
+                        comm,
+                    };
+                    let _ = DIRECT_STATS.insert(&cookie, &stats, 0);
+                    emit_event(KernelEvent {
+                        kind: EVENT_DIRECT_OPEN,
+                        family: AF_INET6,
+                        proto,
+                        _pad0: 0,
+                        pid,
+                        uid,
+                        dst_port: orig_port,
+                        _pad1: 0,
+                        sock_cookie: cookie,
+                        cgroup_id,
+                        dst_ip: orig_ip_bytes,
+                        tx_bytes: 0,
+                        rx_bytes: 0,
+                        timestamp_ns: now,
+                        comm,
+                    });
+                }
             }
             Ok(1)
         }

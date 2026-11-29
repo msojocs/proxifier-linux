@@ -71,7 +71,10 @@ pub struct GlobalConfig {
     pub intercept_udp: u8,
     /// 1 = Leak Prevention / Fail-Close mode (block traffic instead of falling back to direct).
     pub leak_prevention: u8,
-    pub _pad0: [u8; 2],
+    /// 1 = Foreign network namespace sockets (e.g. Docker containers) must be inspected in
+    /// userspace even when `default_fast_action` is `DirectWithStats`.
+    pub force_inspect_containers: u8,
+    pub _pad0: u8,
     /// Local IPv4 proxy TCP listener port in host byte order.
     pub proxy_port_v4: u16,
     /// Local IPv6 proxy TCP listener port in host byte order.
@@ -108,7 +111,8 @@ impl GlobalConfig {
             intercept_dns: 1,
             intercept_udp: 1,
             leak_prevention: 0,
-            _pad0: [0; 2],
+            force_inspect_containers: 0,
+            _pad0: 0,
             proxy_port_v4: 10888,
             proxy_port_v6: 10889,
             udp_proxy_port_v4: 10890,

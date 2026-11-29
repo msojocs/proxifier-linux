@@ -111,6 +111,16 @@ impl ActiveRuntime {
             recheck_task,
         })
     }
+
+    pub fn build_offload_plan(&self) -> proxifier_core::rules::KernelOffloadPlan {
+        let fake_v4 = self.profile.dns.fake_ip_v4_cidr.parse().ok();
+        let fake_v6 = self.profile.dns.fake_ip_v6_cidr.parse().ok();
+        self.rules.build_kernel_offload_plan_for_profile(
+            self.profile.dns.enabled,
+            fake_v4,
+            fake_v6,
+        )
+    }
 }
 
 struct RegistryInner {
@@ -118,6 +128,7 @@ struct RegistryInner {
     history: VecDeque<ConnectionSnapshot>,
     kill_handles: HashMap<u64, oneshot::Sender<()>>,
     cookie_to_id: HashMap<u64, u64>,
+    cookie_last_seen: HashMap<u64, Instant>,
 }
 
 /// Thread-safe registry tracking active & recent connections (both userspace-relayed
@@ -138,6 +149,7 @@ impl ConnectionRegistry {
                 history: VecDeque::with_capacity(256),
                 kill_handles: HashMap::new(),
                 cookie_to_id: HashMap::new(),
+                cookie_last_seen: HashMap::new(),
             }),
         }
     }
@@ -163,6 +175,7 @@ impl ConnectionRegistry {
             && cookie != 0
         {
             inner.cookie_to_id.insert(cookie, id);
+            inner.cookie_last_seen.insert(cookie, Instant::now());
         }
     }
 
@@ -182,14 +195,25 @@ impl ConnectionRegistry {
         }
     }
 
-    pub fn update_by_cookie(&self, cookie: u64, tx_bytes: u64, rx_bytes: u64) -> Option<u64> {
+    pub fn update_by_cookie(
+        &self,
+        cookie: u64,
+        tx_bytes: u64,
+        rx_bytes: u64,
+    ) -> Option<(u64, u64, u64)> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         let id = *inner.cookie_to_id.get(&cookie)?;
-        if let Some(conn) = inner.active.get_mut(&id) {
+        inner.cookie_last_seen.insert(cookie, Instant::now());
+        let (d_tx, d_rx) = if let Some(conn) = inner.active.get_mut(&id) {
+            let dt = tx_bytes.saturating_sub(conn.tx_bytes);
+            let dr = rx_bytes.saturating_sub(conn.rx_bytes);
             conn.tx_bytes = tx_bytes;
             conn.rx_bytes = rx_bytes;
-        }
-        Some(id)
+            (dt, dr)
+        } else {
+            (0, 0)
+        };
+        Some((id, d_tx, d_rx))
     }
 
     pub fn close_by_id(&self, id: u64, tx_bytes: u64, rx_bytes: u64, status: ConnectionStatus) {
@@ -212,13 +236,18 @@ impl ConnectionRegistry {
         tx_bytes: u64,
         rx_bytes: u64,
         status: ConnectionStatus,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, u64, u64)> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
         let id = inner.cookie_to_id.remove(&cookie)?;
+        inner.cookie_last_seen.remove(&cookie);
         inner.kill_handles.remove(&id);
         let mut started_at_ms = now_ms();
+        let mut d_tx = 0u64;
+        let mut d_rx = 0u64;
         if let Some(mut conn) = inner.active.remove(&id) {
             started_at_ms = conn.started_at_ms;
+            d_tx = tx_bytes.saturating_sub(conn.tx_bytes);
+            d_rx = rx_bytes.saturating_sub(conn.rx_bytes);
             conn.tx_bytes = tx_bytes;
             conn.rx_bytes = rx_bytes;
             conn.status = status;
@@ -227,7 +256,42 @@ impl ConnectionRegistry {
             }
             inner.history.push_back(conn);
         }
-        Some((id, started_at_ms))
+        Some((id, started_at_ms, d_tx, d_rx))
+    }
+
+    /// Expires kernel-fast-path UDP connections that have seen no stats updates within `idle_timeout`.
+    pub fn expire_idle_kernel_udp(&self, idle_timeout: Duration) -> Vec<(u64, u64, u64)> {
+        let mut inner = self.inner.lock().expect("registry lock poisoned");
+        let expired_cookies: Vec<(u64, u64)> = inner
+            .cookie_to_id
+            .iter()
+            .filter_map(|(&cookie, &id)| {
+                let conn = inner.active.get(&id)?;
+                if !conn.kernel_fast_path || conn.protocol != proxifier_core::config::RuleProtocol::Udp {
+                    return None;
+                }
+                let last = inner.cookie_last_seen.get(&cookie).copied()?;
+                (last.elapsed() >= idle_timeout).then_some((cookie, id))
+            })
+            .collect();
+
+        let mut closed = Vec::with_capacity(expired_cookies.len());
+        for (cookie, id) in expired_cookies {
+            inner.cookie_to_id.remove(&cookie);
+            inner.cookie_last_seen.remove(&cookie);
+            inner.kill_handles.remove(&id);
+            if let Some(mut conn) = inner.active.remove(&id) {
+                let tx = conn.tx_bytes;
+                let rx = conn.rx_bytes;
+                conn.status = ConnectionStatus::Closed;
+                if inner.history.len() >= MAX_HISTORY_CONNS {
+                    inner.history.pop_front();
+                }
+                inner.history.push_back(conn);
+                closed.push((id, tx, rx));
+            }
+        }
+        closed
     }
 
     pub fn kill(&self, id: u64) -> bool {
@@ -561,6 +625,16 @@ impl DaemonContext {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                for (conn_id, tx_bytes, rx_bytes) in
+                    self.connections.expire_idle_kernel_udp(Duration::from_secs(60))
+                {
+                    self.emit(DaemonEvent::ConnectionClosed {
+                        conn_id,
+                        tx_bytes,
+                        rx_bytes,
+                        status: ConnectionStatus::Closed,
+                    });
+                }
                 let cur_tx = self.total_tx_bytes.load(Ordering::Relaxed);
                 let cur_rx = self.total_rx_bytes.load(Ordering::Relaxed);
                 let cur_direct = self.total_direct_bytes.load(Ordering::Relaxed);
@@ -610,7 +684,7 @@ impl DaemonContext {
         }
 
         let new_runtime = ActiveRuntime::build(target_path.clone(), profile)?;
-        let offload = new_runtime.rules.build_kernel_offload_plan();
+        let offload = new_runtime.build_offload_plan();
         let profile_name = new_runtime.profile.name.clone();
 
         let track_direct = new_runtime.profile.daemon.track_direct_stats;
@@ -639,7 +713,7 @@ impl DaemonContext {
         self.enabled.store(enabled, Ordering::SeqCst);
         if let Some(ebpf) = &self.ebpf {
             let rt = self.active.load();
-            let offload = rt.rules.build_kernel_offload_plan();
+            let offload = rt.build_offload_plan();
             ebpf.sync_profile_maps(&rt.profile, &offload, enabled)?;
         }
         Ok(())
@@ -659,7 +733,7 @@ impl DaemonContext {
         let profile = ProfileConfig::from_file(&target_path)
             .with_context(|| format!("failed to load profile from {}", target_path.display()))?;
         let new_runtime = ActiveRuntime::build(target_path.clone(), profile)?;
-        let offload = new_runtime.rules.build_kernel_offload_plan();
+        let offload = new_runtime.build_offload_plan();
         let profile_name = new_runtime.profile.name.clone();
 
         let track_direct = new_runtime.profile.daemon.track_direct_stats;

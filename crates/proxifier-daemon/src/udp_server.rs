@@ -149,6 +149,18 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
 
         let proc_info = ctx.proc_cache.resolve(meta.pid, &meta.comm);
         let rt = ctx.active.load();
+
+        // Offload unconditionally Direct/Block processes to kernel `PID_FAST_POLICY`
+        // so subsequent UDP/TCP sockets stay native in kernel (preserving P2P hole-punching).
+        if let Some(fast_action) = rt.rules.evaluate_process_fast_action(
+            proc_info.display_name(),
+            proc_info.exe_path.as_deref(),
+            Some(meta.uid),
+            proc_info.cgroup_path.as_deref(),
+            proc_info.container_id.as_deref(),
+        ) {
+            ebpf.set_pid_fast_policy(meta.pid, fast_action);
+        }
         let resolved_domain = rt.dns.resolve_ip_to_domain(orig_dst.ip());
         let dst_host = resolved_domain.as_ref().map(|(d, _)| d.as_str());
 

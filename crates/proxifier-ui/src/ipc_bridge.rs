@@ -236,7 +236,9 @@ async fn subscription_loop(
                 (snapshot, status_opt)
             }
             Err(err) => {
+                let offline_update = detect_offline_daemon_update();
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
+                let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(offline_update));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     _ = sock_rx.changed() => {}
@@ -430,6 +432,65 @@ pub fn detect_daemon_update(status: &DaemonStatus) -> Option<DaemonUpdateInfo> {
         ebpf_meta,
         has_systemd_unit(),
     )
+}
+
+/// Detects whether locally built `proxifierd` / `proxifier-ebpf` artifacts are newer than
+/// the systemd-installed `/usr/bin/proxifierd` and `/usr/lib/proxifier/proxifier-ebpf`
+/// even when the daemon is currently stopped or failed to start.
+pub fn detect_offline_daemon_update() -> Option<DaemonUpdateInfo> {
+    if !has_systemd_unit() {
+        return None;
+    }
+
+    let bin_path = find_proxifierd_binary();
+    let ebpf_path = find_ebpf_object();
+
+    let sys_bin = Path::new("/usr/bin/proxifierd");
+    let sys_ebpf = Path::new("/usr/lib/proxifier/proxifier-ebpf");
+
+    let bin_mtime = bin_path.as_deref().and_then(file_mtime_ms).unwrap_or(0);
+    let sys_bin_mtime = file_mtime_ms(sys_bin).unwrap_or(0);
+    let ebpf_mtime = ebpf_path.as_deref().and_then(file_mtime_ms).unwrap_or(0);
+    let sys_ebpf_mtime = file_mtime_ms(sys_ebpf).unwrap_or(0);
+
+    let bin_newer = bin_path
+        .as_deref()
+        .is_some_and(|p| p != sys_bin && bin_mtime > sys_bin_mtime);
+    let ebpf_newer = ebpf_path
+        .as_deref()
+        .is_some_and(|p| p != sys_ebpf && ebpf_mtime > sys_ebpf_mtime);
+
+    if !bin_newer && !ebpf_newer {
+        return None;
+    }
+
+    let fingerprint = format!(
+        "offline|bin={bin_mtime}|sys_bin={sys_bin_mtime}|ebpf={ebpf_mtime}|sys_ebpf={sys_ebpf_mtime}"
+    );
+    let (reason_zh, reason_en) = match (bin_newer, ebpf_newer) {
+        (true, true) => (
+            "守护进程未运行，且检测到更新的 proxifierd 程序与 eBPF 字节码，请先一键更新并启动"
+                .into(),
+            "Daemon is offline and newer proxifierd binary + eBPF bytecode were found; update and start now".into(),
+        ),
+        (true, false) => (
+            "守护进程未运行，且检测到更新的 proxifierd 程序，请先一键更新并启动".into(),
+            "Daemon is offline and a newer proxifierd binary was found; update and start now"
+                .into(),
+        ),
+        (false, true) => (
+            "守护进程未运行，且检测到更新的 eBPF 内核字节码，请先一键更新并启动".into(),
+            "Daemon is offline and newer eBPF bytecode was found; update and start now".into(),
+        ),
+        (false, false) => unreachable!(),
+    };
+
+    Some(DaemonUpdateInfo {
+        fingerprint,
+        reason_zh,
+        reason_en,
+        will_install_systemd: true,
+    })
 }
 
 fn canonical_if_file(p: PathBuf) -> Option<PathBuf> {
@@ -1101,7 +1162,9 @@ async fn execute_command(
                 let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(update_info));
             }
             Err(err) => {
+                let offline_update = detect_offline_daemon_update();
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
+                let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(offline_update));
             }
         }
         return;

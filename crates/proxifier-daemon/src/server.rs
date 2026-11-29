@@ -137,6 +137,18 @@ async fn handle_connection(
     let rt = ctx.active.load();
     let proc_info = ctx.proc_cache.resolve(meta.pid, &meta.comm);
 
+    // Offload unconditionally Direct/Block processes to kernel `PID_FAST_POLICY`
+    // so subsequent TCP/UDP sockets bypass userspace redirection with zero-copy stats.
+    if let Some(fast_action) = rt.rules.evaluate_process_fast_action(
+        proc_info.display_name(),
+        proc_info.exe_path.as_deref(),
+        Some(meta.uid),
+        proc_info.cgroup_path.as_deref(),
+        proc_info.container_id.as_deref(),
+    ) {
+        ebpf.set_pid_fast_policy(meta.pid, fast_action);
+    }
+
     // 1. Reverse-resolve Fake-IP or cached local DNS domain.
     let mut resolved_domain = rt.dns.resolve_ip_to_domain(orig_dst.ip());
     let mut is_fake_ip = resolved_domain.as_ref().is_some_and(|(_, f)| *f);

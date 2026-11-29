@@ -14,9 +14,9 @@ use aya::programs::{
 };
 use aya::Ebpf;
 use proxifier_common::{
-    ConnMeta, EndpointKeyV4, EndpointKeyV6, GlobalConfig, KernelEvent, TupleKey, AF_INET, AF_INET6,
-    EVENT_BLOCKED, EVENT_DIRECT_CLOSE, EVENT_DIRECT_OPEN, EVENT_DIRECT_STATS, IPPROTO_TCP,
-    IPPROTO_UDP, PROXIFIER_SO_MARK, SO_PROXIFIER_META,
+    ConnMeta, EndpointKeyV4, EndpointKeyV6, FastAction, GlobalConfig, KernelEvent, TupleKey,
+    AF_INET, AF_INET6, EVENT_BLOCKED, EVENT_DIRECT_CLOSE, EVENT_DIRECT_OPEN, EVENT_DIRECT_STATS,
+    IPPROTO_TCP, IPPROTO_UDP, PROXIFIER_SO_MARK, SO_PROXIFIER_META,
 };
 use proxifier_core::config::{ProfileConfig, RuleProtocol};
 use proxifier_core::proxy::decode_ebpf_addr;
@@ -152,6 +152,7 @@ impl EbpfRuntime {
             cgroup = %cgroup_path.display(),
             v4_cidrs = offload_plan.v4_cidrs.len(),
             v6_cidrs = offload_plan.v6_cidrs.len(),
+            comm_policies = offload_plan.comm_policies.len(),
             dns_intercept = profile.dns.enabled,
             udp_intercept = profile.daemon.intercept_udp,
             default_fast = ?offload_plan.default_fast_action,
@@ -195,6 +196,47 @@ impl EbpfRuntime {
             self.daemon_netns_cookie,
             self.bridge_ip_v4,
         )
+    }
+
+    /// Dynamically installs a per-PID kernel fast-path policy (`DirectWithStats` or `Block`)
+    /// so subsequent TCP/UDP sockets from `pid` bypass userspace redirection completely.
+    pub fn set_pid_fast_policy(&self, pid: u32, action: FastAction) {
+        if pid == 0 {
+            return;
+        }
+        let Ok(mut ebpf) = self.ebpf.lock() else {
+            return;
+        };
+        if let Some(map) = ebpf.map_mut("PID_FAST_POLICY")
+            && let Ok(mut pid_map) = BpfHashMap::<_, u32, u8>::try_from(map)
+        {
+            let _ = pid_map.insert(pid, action as u8, 0);
+        }
+    }
+
+    /// Dynamically marks a resolved IP address for userspace interception (`INTERCEPT_IPS_V4/V6`).
+    /// Called by the built-in DNS server before replying when a resolved domain matches a non-Direct rule.
+    pub fn add_intercept_ip(&self, ip: IpAddr) {
+        let Ok(mut ebpf) = self.ebpf.lock() else {
+            return;
+        };
+        match ip {
+            IpAddr::V4(v4) => {
+                if let Some(map) = ebpf.map_mut("INTERCEPT_IPS_V4")
+                    && let Ok(mut ip_map) = BpfHashMap::<_, u32, u8>::try_from(map)
+                {
+                    let key = u32::from_ne_bytes(v4.octets());
+                    let _ = ip_map.insert(key, 1, 0);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some(map) = ebpf.map_mut("INTERCEPT_IPS_V6")
+                    && let Ok(mut ip_map) = BpfHashMap::<_, [u8; 16], u8>::try_from(map)
+                {
+                    let _ = ip_map.insert(v6.octets(), 1, 0);
+                }
+            }
+        }
     }
 
     /// Gracefully pauses interception in kernel space before process teardown.
@@ -365,6 +407,51 @@ fn populate_maps(
         }
     }
 
+    // 3b. Refresh exact-comm fast-path rules and clear stale per-PID dynamic cache.
+    {
+        let mut comm_map: BpfHashMap<_, [u8; 16], u8> = BpfHashMap::try_from(
+            ebpf.map_mut("COMM_FAST_POLICY")
+                .context("missing COMM_FAST_POLICY map")?,
+        )?;
+        let old_keys: Vec<_> = comm_map.keys().filter_map(Result::ok).collect();
+        for k in old_keys {
+            let _ = comm_map.remove(&k);
+        }
+        for (comm_key, action) in &offload_plan.comm_policies {
+            comm_map.insert(*comm_key, *action as u8, 0)?;
+        }
+    }
+    {
+        let mut pid_map: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(
+            ebpf.map_mut("PID_FAST_POLICY")
+                .context("missing PID_FAST_POLICY map")?,
+        )?;
+        let old_pids: Vec<_> = pid_map.keys().filter_map(Result::ok).collect();
+        for p in old_pids {
+            let _ = pid_map.remove(&p);
+        }
+    }
+    {
+        let mut ip4_map: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(
+            ebpf.map_mut("INTERCEPT_IPS_V4")
+                .context("missing INTERCEPT_IPS_V4 map")?,
+        )?;
+        let old_ips: Vec<_> = ip4_map.keys().filter_map(Result::ok).collect();
+        for ip in old_ips {
+            let _ = ip4_map.remove(&ip);
+        }
+    }
+    {
+        let mut ip6_map: BpfHashMap<_, [u8; 16], u8> = BpfHashMap::try_from(
+            ebpf.map_mut("INTERCEPT_IPS_V6")
+                .context("missing INTERCEPT_IPS_V6 map")?,
+        )?;
+        let old_ips: Vec<_> = ip6_map.keys().filter_map(Result::ok).collect();
+        for ip in old_ips {
+            let _ = ip6_map.remove(&ip);
+        }
+    }
+
     // 4. Write GLOBAL_CONFIG last to toggle/update interception atomically.
     {
         let mut cfg_map: Array<_, GlobalConfig> = Array::try_from(
@@ -378,7 +465,8 @@ fn populate_maps(
             intercept_dns: u8::from(profile.dns.enabled),
             intercept_udp: u8::from(profile.daemon.intercept_udp),
             leak_prevention: u8::from(profile.daemon.leak_prevention),
-            _pad0: [0; 2],
+            force_inspect_containers: u8::from(offload_plan.force_inspect_containers),
+            _pad0: 0,
             proxy_port_v4: profile.daemon.listen_port_v4,
             proxy_port_v6: profile.daemon.listen_port_v6,
             udp_proxy_port_v4: profile.daemon.udp_listen_port_v4,
@@ -727,10 +815,13 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         if !ctx.active.load().profile.daemon.track_direct_stats {
                             continue;
                         }
-                        if let Some(conn_id) =
+                        if let Some((conn_id, d_tx, d_rx)) =
                             ctx.connections
                                 .update_by_cookie(ev.sock_cookie, ev.tx_bytes, ev.rx_bytes)
                         {
+                            if d_tx > 0 || d_rx > 0 {
+                                ctx.record_traffic_bytes(d_tx, d_rx, true);
+                            }
                             ctx.emit(DaemonEvent::ConnectionUpdated {
                                 conn_id,
                                 tx_bytes: ev.tx_bytes,
@@ -739,12 +830,17 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
                         }
                     }
                     EVENT_DIRECT_CLOSE => {
-                        if let Some((conn_id, started_at_ms)) = ctx.connections.close_by_cookie(
-                            ev.sock_cookie,
-                            ev.tx_bytes,
-                            ev.rx_bytes,
-                            ConnectionStatus::Closed,
-                        ) {
+                        if let Some((conn_id, started_at_ms, d_tx, d_rx)) =
+                            ctx.connections.close_by_cookie(
+                                ev.sock_cookie,
+                                ev.tx_bytes,
+                                ev.rx_bytes,
+                                ConnectionStatus::Closed,
+                            )
+                        {
+                            if d_tx > 0 || d_rx > 0 {
+                                ctx.record_traffic_bytes(d_tx, d_rx, true);
+                            }
                             ctx.emit(DaemonEvent::ConnectionClosed {
                                 conn_id,
                                 tx_bytes: ev.tx_bytes,
