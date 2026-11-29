@@ -88,6 +88,10 @@ pub struct GlobalConfig {
     pub exempt_mark: u32,
     /// Minimum interval (nanoseconds) between periodic Direct stats RingBuf events per socket.
     pub stats_report_interval_ns: u64,
+    /// Network namespace cookie (`SO_NETNS_COOKIE`) of `proxifierd`.
+    /// When non-zero, sockets belonging to any other network namespace (e.g. Docker containers)
+    /// are bypassed so their traffic is not redirected into their own isolated loopback.
+    pub daemon_netns_cookie: u64,
 }
 
 impl GlobalConfig {
@@ -108,6 +112,7 @@ impl GlobalConfig {
             dns_port_v6: 10854,
             exempt_mark: PROXIFIER_SO_MARK,
             stats_report_interval_ns: 1_000_000_000, // 1s
+            daemon_netns_cookie: 0,
         }
     }
 }

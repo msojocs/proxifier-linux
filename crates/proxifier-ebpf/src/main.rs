@@ -9,7 +9,7 @@ use aya_ebpf::{
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
         bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_sock_ops_cb_flags_set,
-        r#gen::bpf_get_socket_cookie,
+        r#gen::{bpf_get_netns_cookie, bpf_get_socket_cookie},
     },
     macros::{cgroup_skb, cgroup_sock_addr, cgroup_sockopt, map, sock_ops},
     maps::{
@@ -164,6 +164,16 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     };
     if cfg.enabled == 0 && cfg.leak_prevention == 0 {
         return Ok(1);
+    }
+
+    // Bypass sockets in foreign network namespaces (e.g. Docker/Podman containers),
+    // because redirecting them to 127.0.0.1 would target the container's own loopback
+    // where `proxifierd` is not listening.
+    if cfg.daemon_netns_cookie != 0 {
+        let netns_cookie = unsafe { bpf_get_netns_cookie(ctx.as_ptr() as *mut _) };
+        if netns_cookie != 0 && netns_cookie != cfg.daemon_netns_cookie {
+            return Ok(1);
+        }
     }
 
     let sa = unsafe { &mut *ctx.sock_addr };
@@ -391,6 +401,16 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     };
     if cfg.enabled == 0 && cfg.leak_prevention == 0 {
         return Ok(1);
+    }
+
+    // Bypass sockets in foreign network namespaces (e.g. Docker/Podman containers),
+    // because redirecting them to 127.0.0.1 would target the container's own loopback
+    // where `proxifierd` is not listening.
+    if cfg.daemon_netns_cookie != 0 {
+        let netns_cookie = unsafe { bpf_get_netns_cookie(ctx.as_ptr() as *mut _) };
+        if netns_cookie != 0 && netns_cookie != cfg.daemon_netns_cookie {
+            return Ok(1);
+        }
     }
 
     let sa = unsafe { &mut *ctx.sock_addr };

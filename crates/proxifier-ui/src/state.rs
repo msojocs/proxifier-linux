@@ -150,6 +150,16 @@ pub struct NotificationItem {
     pub duration: Duration,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonUpdateInfo {
+    /// Fingerprint identifying the detected update so dismissing still re-alerts on a newer build.
+    pub fingerprint: String,
+    pub reason_zh: String,
+    pub reason_en: String,
+    /// True when updating will install local binaries into systemd paths (`/usr/bin/proxifierd`, `/usr/lib/proxifier/proxifier-ebpf`).
+    pub will_install_systemd: bool,
+}
+
 /// Complete client-side UI state synchronized from `proxifierd` over UDS IPC.
 pub struct UiState {
     pub connected: bool,
@@ -159,6 +169,9 @@ pub struct UiState {
     pub notifications: Vec<NotificationItem>,
     next_notification_id: u64,
     pub status: Option<DaemonStatus>,
+    pub daemon_update: Option<DaemonUpdateInfo>,
+    pub dismissed_update_fingerprint: Option<String>,
+    pub daemon_updating: bool,
     pub profile: Option<ProfileConfig>,
     pub health: Vec<ProxyHealthSnapshot>,
     pub connections: Vec<ConnectionSnapshot>,
@@ -184,6 +197,9 @@ impl UiState {
             notifications: Vec::new(),
             next_notification_id: 1,
             status: None,
+            daemon_update: None,
+            dismissed_update_fingerprint: None,
+            daemon_updating: false,
             profile: None,
             health: Vec::new(),
             connections: Vec::new(),
@@ -222,6 +238,15 @@ impl UiState {
 
     pub fn dismiss_notification(&mut self, id: u64) {
         self.notifications.retain(|n| n.id != id);
+    }
+
+    pub fn visible_daemon_update(&self) -> Option<&DaemonUpdateInfo> {
+        let info = self.daemon_update.as_ref()?;
+        if self.dismissed_update_fingerprint.as_deref() == Some(info.fingerprint.as_str()) {
+            None
+        } else {
+            Some(info)
+        }
     }
 
     /// Removes expired notifications and returns `true` if any were pruned.

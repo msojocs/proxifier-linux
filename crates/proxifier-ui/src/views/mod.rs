@@ -17,7 +17,10 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, ColorName, IndexPath, Sizable, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme, ColorName, Disableable, IndexPath, Sizable, Theme, ThemeMode,
+    TitleBar,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -522,6 +525,28 @@ impl ProxifierApp {
             }
             BridgeUpdate::FakeIpEntries(entries) => {
                 self.state.fake_ip_entries = entries;
+            }
+            BridgeUpdate::DaemonUpdateAvailable(info) => {
+                let became_available = self.state.daemon_update.is_none() && info.is_some();
+                if let Some(ref new_info) = info
+                    && self.state.dismissed_update_fingerprint.as_deref()
+                        != Some(new_info.fingerprint.as_str())
+                {
+                    self.state.dismissed_update_fingerprint = None;
+                }
+                self.state.daemon_update = info;
+                if became_available {
+                    self.state.push_notification(
+                        NotificationKind::Warning,
+                        self.lang.t(
+                            "检测到守护进程需要更新，请点击顶部横幅一键更新",
+                            "Daemon update available; click the top banner to update",
+                        ),
+                    );
+                }
+            }
+            BridgeUpdate::DaemonUpdateFinished => {
+                self.state.daemon_updating = false;
             }
         }
     }
@@ -1447,6 +1472,105 @@ impl ProxifierApp {
                             } else {
                                 format!("连接状态: {err_detail}")
                             }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(update_info) = self.state.visible_daemon_update().cloned() {
+            let lang = self.lang;
+            let updating = self.state.daemon_updating;
+            let reason = match lang {
+                Lang::Zh => update_info.reason_zh.clone(),
+                Lang::En => update_info.reason_en.clone(),
+            };
+            let btn_label = if updating {
+                lang.t("正在更新守护进程...", "Updating Daemon...")
+            } else if update_info.will_install_systemd {
+                lang.t(
+                    "一键安装并重启守护进程 (Polkit)",
+                    "Install & Restart Daemon (Polkit)",
+                )
+            } else {
+                lang.t("立即更新守护进程 (Polkit)", "Update Daemon Now (Polkit)")
+            };
+            let fp = update_info.fingerprint.clone();
+
+            return Some(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .justify_between()
+                    .items_center()
+                    .bg(theme.secondary)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Tag::color(ColorName::Yellow)
+                                    .small()
+                                    .child(lang.t("守护进程需要更新", "Daemon Update Required")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(reason),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("banner-update-daemon")
+                                    .cursor_pointer()
+                                    .small()
+                                    .primary()
+                                    .disabled(updating)
+                                    .label(btn_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.daemon_updating {
+                                            return;
+                                        }
+                                        this.state.daemon_updating = true;
+                                        this.state.push_notification(
+                                            NotificationKind::Info,
+                                            this.lang.t(
+                                                "正在请求管理员权限更新守护进程...",
+                                                "Requesting privileges to update daemon...",
+                                            ),
+                                        );
+                                        this.bridge.send(UiCommand::UpdateDaemon);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("banner-recheck-daemon")
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label(lang.t("重新检测", "Re-check"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send(UiCommand::RefreshAll);
+                                    })),
+                            )
+                            .child(
+                                Button::new("banner-dismiss-update")
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .ghost()
+                                    .label(lang.t("稍后提醒", "Later"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.dismissed_update_fingerprint = Some(fp.clone());
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .into_any_element(),
             );

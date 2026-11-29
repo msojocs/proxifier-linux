@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use proxifier_core::chain::ProxyHealthSnapshot;
 use proxifier_core::checker::{ProxyCheckOptions, ProxyCheckResult};
@@ -13,6 +13,8 @@ use proxifier_ipc::{
 };
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
+use crate::state::DaemonUpdateInfo;
+
 /// Commands sent from the GPUI UI thread (or system tray) to the background Tokio IPC bridge.
 #[derive(Debug)]
 pub enum UiCommand {
@@ -23,6 +25,7 @@ pub enum UiCommand {
         target_socket: PathBuf,
     },
     RestartDaemon,
+    UpdateDaemon,
     SetEnabled(bool),
     SetLeakPrevention(bool),
     ReloadProfile,
@@ -73,6 +76,8 @@ pub enum BridgeUpdate {
         action: RuleAction,
     },
     FakeIpEntries(Vec<FakeIpEntry>),
+    DaemonUpdateAvailable(Option<DaemonUpdateInfo>),
+    DaemonUpdateFinished,
 }
 
 /// Handle held by the GPUI root view and system tray to talk to `proxifierd`.
@@ -164,6 +169,15 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                                 restart_daemon(current_sock, sock_tx_clone, child_slot, tx).await;
                             });
                         }
+                        UiCommand::UpdateDaemon => {
+                            let current_sock = sock_rx.borrow().clone();
+                            let tx = upd_tx.clone();
+                            let sock_tx_clone = sock_tx.clone();
+                            let child_slot = Arc::clone(&managed_child);
+                            tokio::spawn(async move {
+                                update_daemon(current_sock, sock_tx_clone, child_slot, tx).await;
+                            });
+                        }
                         UiCommand::Shutdown(done_tx) => {
                             let sock = sock_rx.borrow().clone();
                             let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -213,10 +227,13 @@ async fn subscription_loop(
 ) {
     loop {
         let socket_path = sock_rx.borrow_and_update().clone();
-        match fetch_full_snapshot(&socket_path).await {
+        let (snapshot, mut last_status) = match fetch_full_snapshot(&socket_path).await {
             Ok(snapshot) => {
-                let _ = tx.send(BridgeUpdate::Connected);
-                let _ = tx.send(snapshot);
+                let status_opt = match &snapshot {
+                    BridgeUpdate::FullSnapshot { status, .. } => Some(status.clone()),
+                    _ => None,
+                };
+                (snapshot, status_opt)
             }
             Err(err) => {
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
@@ -226,12 +243,21 @@ async fn subscription_loop(
                 }
                 continue;
             }
-        }
+        };
+
+        let mut last_update_info = last_status.as_ref().and_then(detect_daemon_update);
+        let _ = tx.send(BridgeUpdate::Connected);
+        let _ = tx.send(snapshot);
+        let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(
+            last_update_info.clone(),
+        ));
 
         // Open dedicated streaming connection for real-time events.
         match IpcClient::connect(&socket_path).await {
             Ok(client) => match client.subscribe().await {
                 Ok(mut stream) => {
+                    let mut update_check_tick = tokio::time::interval(Duration::from_secs(5));
+                    update_check_tick.tick().await;
                     loop {
                         tokio::select! {
                             ev_res = stream.next_event() => {
@@ -244,6 +270,14 @@ async fn subscription_loop(
                                         if is_reload
                                             && let Ok(snap) = fetch_full_snapshot(&socket_path).await
                                         {
+                                            if let BridgeUpdate::FullSnapshot { ref status, .. } = snap {
+                                                last_status = Some(status.clone());
+                                                let next_info = detect_daemon_update(status);
+                                                if next_info != last_update_info {
+                                                    last_update_info = next_info.clone();
+                                                    let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(next_info));
+                                                }
+                                            }
                                             let _ = tx.send(snap);
                                         }
                                     }
@@ -252,6 +286,15 @@ async fn subscription_loop(
                                             "event stream closed by daemon".into(),
                                         ));
                                         break;
+                                    }
+                                }
+                            }
+                            _ = update_check_tick.tick() => {
+                                if let Some(ref st) = last_status {
+                                    let next_info = detect_daemon_update(st);
+                                    if next_info != last_update_info {
+                                        last_update_info = next_info.clone();
+                                        let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(next_info));
                                     }
                                 }
                             }
@@ -275,6 +318,118 @@ async fn subscription_loop(
             _ = sock_rx.changed() => {}
         }
     }
+}
+
+fn has_systemd_unit() -> bool {
+    Path::new("/usr/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/lib/systemd/system/proxifierd.service").exists()
+        || Path::new("/etc/systemd/system/proxifierd.service").exists()
+}
+
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
+
+fn evaluate_daemon_update(
+    status: &DaemonStatus,
+    ui_version: &str,
+    candidate_bin: Option<(&Path, u64)>,
+    candidate_ebpf: Option<(&Path, u64)>,
+    systemd_installed: bool,
+) -> Option<DaemonUpdateInfo> {
+    let bin_is_system = candidate_bin
+        .map(|(p, _)| p == Path::new("/usr/bin/proxifierd"))
+        .unwrap_or(true);
+    let ebpf_is_system = candidate_ebpf
+        .map(|(p, _)| p == Path::new("/usr/lib/proxifier/proxifier-ebpf"))
+        .unwrap_or(true);
+    let will_install_systemd = systemd_installed && (!bin_is_system || !ebpf_is_system);
+
+    let fingerprint = format!(
+        "v={}|start={}|bin={}|ebpf={}",
+        status.version,
+        status.started_at_ms,
+        candidate_bin.map(|(_, m)| m).unwrap_or(0),
+        candidate_ebpf.map(|(_, m)| m).unwrap_or(0),
+    );
+
+    if status.version != ui_version {
+        return Some(DaemonUpdateInfo {
+            fingerprint,
+            reason_zh: format!(
+                "运行中的守护进程版本 (v{}) 与当前 UI 版本 (v{}) 不一致，需要更新守护进程",
+                status.version, ui_version
+            ),
+            reason_en: format!(
+                "Running daemon version (v{}) differs from UI version (v{}); update required",
+                status.version, ui_version
+            ),
+            will_install_systemd,
+        });
+    }
+
+    if status.started_at_ms == 0 {
+        return Some(DaemonUpdateInfo {
+            fingerprint,
+            reason_zh: "运行中的守护进程为旧版构建，请更新并重启以应用最新修复".into(),
+            reason_en: "Running daemon is an older build; update and restart to apply latest fixes"
+                .into(),
+            will_install_systemd,
+        });
+    }
+
+    let bin_baseline = status.exe_mtime_ms.unwrap_or(status.started_at_ms);
+    let bin_updated = candidate_bin.is_some_and(|(_, mtime)| mtime > bin_baseline);
+
+    let ebpf_baseline = status.ebpf_mtime_ms.unwrap_or(status.started_at_ms);
+    let ebpf_updated =
+        status.ebpf_attached && candidate_ebpf.is_some_and(|(_, mtime)| mtime > ebpf_baseline);
+
+    match (bin_updated, ebpf_updated) {
+        (true, true) => Some(DaemonUpdateInfo {
+            fingerprint,
+            reason_zh: "检测到新的 proxifierd 程序与 eBPF 字节码，需要更新并重启守护进程".into(),
+            reason_en:
+                "Newer proxifierd binary and eBPF bytecode detected; update daemon to apply".into(),
+            will_install_systemd,
+        }),
+        (true, false) => Some(DaemonUpdateInfo {
+            fingerprint,
+            reason_zh: "检测到新的 proxifierd 程序，需要更新并重启守护进程".into(),
+            reason_en: "Newer proxifierd binary detected; update daemon to apply".into(),
+            will_install_systemd,
+        }),
+        (false, true) => Some(DaemonUpdateInfo {
+            fingerprint,
+            reason_zh: "检测到新的 eBPF 内核字节码，需要更新并重启守护进程以重新加载".into(),
+            reason_en: "Newer eBPF bytecode detected; update daemon to reload kernel hooks".into(),
+            will_install_systemd,
+        }),
+        (false, false) => None,
+    }
+}
+
+pub fn detect_daemon_update(status: &DaemonStatus) -> Option<DaemonUpdateInfo> {
+    let bin_path = find_proxifierd_binary();
+    let bin_meta = bin_path
+        .as_deref()
+        .and_then(|p| file_mtime_ms(p).map(|m| (p, m)));
+    let ebpf_path = find_ebpf_object();
+    let ebpf_meta = ebpf_path
+        .as_deref()
+        .and_then(|p| file_mtime_ms(p).map(|m| (p, m)));
+
+    evaluate_daemon_update(
+        status,
+        env!("CARGO_PKG_VERSION"),
+        bin_meta,
+        ebpf_meta,
+        has_systemd_unit(),
+    )
 }
 
 fn canonical_if_file(p: PathBuf) -> Option<PathBuf> {
@@ -661,6 +816,193 @@ async fn restart_daemon(
     }
 }
 
+async fn update_daemon(
+    current_socket: PathBuf,
+    sock_tx: watch::Sender<PathBuf>,
+    managed_child: Arc<Mutex<Option<Child>>>,
+    tx: std_mpsc::Sender<BridgeUpdate>,
+) {
+    let has_managed_dry_run = managed_child
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+
+    if has_managed_dry_run || current_socket == Path::new("/tmp/proxifier.sock") {
+        launch_daemon(true, current_socket, sock_tx, managed_child, tx.clone()).await;
+        let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+        return;
+    }
+
+    let Some(bin) = find_proxifierd_binary() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到新的 proxifierd 可执行文件，请先运行 `cargo xtask build`".into(),
+        ));
+        let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+        return;
+    };
+    let Some(ebpf) = find_ebpf_object() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到新的 eBPF 字节码 (proxifier-ebpf)，请先运行 `cargo xtask build`".into(),
+        ));
+        let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+        return;
+    };
+
+    if has_systemd_unit() {
+        let bin_is_system = bin == Path::new("/usr/bin/proxifierd");
+        let ebpf_is_system = ebpf == Path::new("/usr/lib/proxifier/proxifier-ebpf");
+        let need_install = !bin_is_system || !ebpf_is_system;
+
+        if need_install {
+            let _ = tx.send(BridgeUpdate::Ack(
+                "正在通过 Polkit (pkexec) 安装最新守护进程与 eBPF 字节码并重启服务...".into(),
+            ));
+        } else {
+            let _ = tx.send(BridgeUpdate::Ack(
+                "正在通过 Polkit (pkexec) 重启 systemd proxifierd 服务...".into(),
+            ));
+        }
+
+        let bin_arg = bin.clone();
+        let ebpf_arg = ebpf.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            if need_install {
+                Command::new("pkexec")
+                    .arg("sh")
+                    .arg("-c")
+                    .arg(
+                        "set -e; \
+                         systemctl stop proxifierd || true; \
+                         pkill -x proxifierd || true; \
+                         sleep 0.3; \
+                         install -Dm755 \"$1\" /usr/bin/proxifierd; \
+                         install -Dm644 \"$2\" /usr/lib/proxifier/proxifier-ebpf; \
+                         systemctl start proxifierd",
+                    )
+                    .arg("_")
+                    .arg(&bin_arg)
+                    .arg(&ebpf_arg)
+                    .output()
+            } else {
+                Command::new("pkexec")
+                    .arg("sh")
+                    .arg("-c")
+                    .arg(
+                        "set -e; \
+                         systemctl stop proxifierd || true; \
+                         pkill -x proxifierd || true; \
+                         sleep 0.3; \
+                         systemctl start proxifierd",
+                    )
+                    .output()
+            }
+        })
+        .await;
+
+        match res {
+            Ok(Ok(out)) if out.status.success() => {
+                let target_sock = PathBuf::from("/run/proxifier/daemon.sock");
+                let _ = tx.send(BridgeUpdate::SocketChanged(
+                    target_sock.display().to_string(),
+                ));
+                let _ = sock_tx.send(target_sock);
+                let _ = tx.send(BridgeUpdate::Ack(
+                    "守护进程已更新并重启，正在重新连接...".into(),
+                ));
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit={}", out.status)
+                } else {
+                    stderr
+                };
+                let _ = tx.send(BridgeUpdate::Error(format!(
+                    "更新守护进程失败或已取消: {detail}"
+                )));
+            }
+            Ok(Err(err)) => {
+                let _ = tx.send(BridgeUpdate::Error(format!("调用 pkexec 失败: {err}")));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeUpdate::Error(format!("更新任务异常: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+        return;
+    }
+
+    let Some(cfg) = find_default_config() else {
+        let _ = tx.send(BridgeUpdate::Error(
+            "未找到配置文件 (/etc/proxifier/config.toml)".into(),
+        ));
+        let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+        return;
+    };
+
+    let _ = tx.send(BridgeUpdate::Ack(
+        "正在弹出管理员授权窗口 (pkexec) 更新并重启 proxifierd...".into(),
+    ));
+
+    let log_path = PathBuf::from("/tmp/proxifierd-pkexec.log");
+    let log_file = std::fs::File::create(&log_path).ok();
+    let stdout_cfg = log_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let stderr_cfg = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+
+    let spawn_res = Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg("pkill -x proxifierd || true; sleep 0.3; exec \"$1\" --config \"$2\" --ebpf-path \"$3\" --ipc-socket \"$4\"")
+        .arg("_")
+        .arg(&bin)
+        .arg(&cfg)
+        .arg(&ebpf)
+        .arg(&current_socket)
+        .stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
+        .spawn();
+
+    match spawn_res {
+        Ok(mut child) => {
+            let _ = sock_tx.send(current_socket.clone());
+            let tx_wait = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(status) = child.wait()
+                    && !status.success()
+                {
+                    let detail = std::fs::read_to_string(&log_path)
+                        .ok()
+                        .map(|s| {
+                            s.lines()
+                                .rev()
+                                .take(3)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("exit={status}"));
+                    let _ = tx_wait.send(BridgeUpdate::Error(format!(
+                        "proxifierd 更新退出 ({status}): {detail}（完整日志: {}）",
+                        log_path.display()
+                    )));
+                }
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BridgeUpdate::Error(format!("无法调用 pkexec ({err})")));
+        }
+    }
+    let _ = tx.send(BridgeUpdate::DaemonUpdateFinished);
+}
+
 async fn fetch_full_snapshot(socket_path: &PathBuf) -> Result<BridgeUpdate, String> {
     let mut client = IpcClient::connect(socket_path)
         .await
@@ -750,8 +1092,13 @@ async fn execute_command(
     if matches!(cmd, UiCommand::RefreshAll) {
         match fetch_full_snapshot(&socket_path).await {
             Ok(snap) => {
+                let update_info = match &snap {
+                    BridgeUpdate::FullSnapshot { status, .. } => detect_daemon_update(status),
+                    _ => None,
+                };
                 let _ = tx.send(BridgeUpdate::Connected);
                 let _ = tx.send(snap);
+                let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(update_info));
             }
             Err(err) => {
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
@@ -937,8 +1284,93 @@ async fn execute_command(
         | UiCommand::SwitchSocket(_)
         | UiCommand::StartDaemon { .. }
         | UiCommand::RestartDaemon
+        | UiCommand::UpdateDaemon
         | UiCommand::Shutdown(_) => {
             unreachable!()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxifier_core::config::DnsMode;
+
+    fn sample_status() -> DaemonStatus {
+        DaemonStatus {
+            version: "0.1.0".into(),
+            profile_name: "Default".into(),
+            config_path: "/etc/proxifier/config.toml".into(),
+            enabled: true,
+            leak_prevention: false,
+            ebpf_attached: true,
+            dns_enabled: true,
+            dns_mode: DnsMode::Auto,
+            effective_proxy_dns: false,
+            active_connections: 0,
+            total_connections: 0,
+            proxy_count: 1,
+            chain_count: 0,
+            rule_count: 1,
+            pid: 1234,
+            started_at_ms: 1_700_000_000_000,
+            exe_path: Some("/usr/bin/proxifierd".into()),
+            ebpf_path: Some("/usr/lib/proxifier/proxifier-ebpf".into()),
+            exe_mtime_ms: Some(1_700_000_000_000),
+            ebpf_mtime_ms: Some(1_700_000_000_000),
+        }
+    }
+
+    #[test]
+    fn detects_legacy_daemon_without_started_at_metadata() {
+        let mut st = sample_status();
+        st.started_at_ms = 0;
+        let info = evaluate_daemon_update(
+            &st,
+            "0.1.0",
+            Some((Path::new("/usr/bin/proxifierd"), 1_700_000_000_000)),
+            Some((Path::new("/usr/lib/proxifier/proxifier-ebpf"), 1_700_000_000_000)),
+            true,
+        );
+        assert!(info.is_some());
+        assert!(!info.unwrap().will_install_systemd);
+    }
+
+    #[test]
+    fn detects_newer_ebpf_or_binary_and_clears_when_up_to_date() {
+        let st = sample_status();
+        // Up to date
+        let none = evaluate_daemon_update(
+            &st,
+            "0.1.0",
+            Some((Path::new("/usr/bin/proxifierd"), 1_700_000_000_000)),
+            Some((Path::new("/usr/lib/proxifier/proxifier-ebpf"), 1_700_000_000_000)),
+            true,
+        );
+        assert!(none.is_none());
+
+        // Newer local dev build + eBPF
+        let info = evaluate_daemon_update(
+            &st,
+            "0.1.0",
+            Some((Path::new("target/debug/proxifierd"), 1_700_000_005_000)),
+            Some((
+                Path::new("target/bpfel-unknown-none/release/proxifier-ebpf"),
+                1_700_000_005_000,
+            )),
+            true,
+        )
+        .expect("should detect newer binary and ebpf");
+        assert!(info.will_install_systemd);
+        assert!(info.reason_en.contains("binary and eBPF"));
+    }
+
+    #[test]
+    fn detects_version_mismatch() {
+        let mut st = sample_status();
+        st.version = "0.0.9".into();
+        let info = evaluate_daemon_update(&st, "0.1.0", None, None, false)
+            .expect("should detect version mismatch");
+        assert!(info.reason_en.contains("0.0.9"));
     }
 }

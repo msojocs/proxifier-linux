@@ -71,6 +71,18 @@ pub struct DaemonStatus {
     pub proxy_count: usize,
     pub chain_count: usize,
     pub rule_count: usize,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub ebpf_path: Option<String>,
+    #[serde(default)]
+    pub exe_mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub ebpf_mtime_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, Theme, ThemeMode};
 use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled};
 
 use crate::i18n::Lang;
@@ -408,6 +408,28 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .label(lang.t("重启守护进程", "Restart Daemon"))
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.bridge.send(UiCommand::RestartDaemon);
+                                })),
+                        )
+                        .child(
+                            Button::new("set-update-daemon")
+                                .cursor_pointer()
+                                .small()
+                                .primary()
+                                .disabled(app.state.daemon_updating)
+                                .label(if app.state.daemon_updating {
+                                    lang.t("正在更新...", "Updating...")
+                                } else if app.state.daemon_update.is_some() {
+                                    lang.t("更新守护进程 (有新版本)", "Update Daemon (Available)")
+                                } else {
+                                    lang.t("更新守护进程", "Update Daemon")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.state.daemon_updating {
+                                        return;
+                                    }
+                                    this.state.daemon_updating = true;
+                                    this.bridge.send(UiCommand::UpdateDaemon);
+                                    cx.notify();
                                 })),
                         ),
                 ),

@@ -448,6 +448,9 @@ pub struct DaemonContext {
     total_rx_bytes: AtomicU64,
     total_direct_bytes: AtomicU64,
     total_proxy_bytes: AtomicU64,
+    started_at_ms: u64,
+    exe_path: Option<String>,
+    exe_mtime_ms: Option<u64>,
 }
 
 impl DaemonContext {
@@ -457,6 +460,17 @@ impl DaemonContext {
         ebpf: Option<Arc<EbpfRuntime>>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(4096);
+        let exe_path_buf = std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let exe_mtime_ms = exe_path_buf.as_deref().and_then(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+        });
+        let exe_path = exe_path_buf.map(|p| p.display().to_string());
         Arc::new(Self {
             active: ArcSwap::from_pointee(initial),
             enabled: AtomicBool::new(true),
@@ -471,6 +485,9 @@ impl DaemonContext {
             total_rx_bytes: AtomicU64::new(0),
             total_direct_bytes: AtomicU64::new(0),
             total_proxy_bytes: AtomicU64::new(0),
+            started_at_ms: now_ms(),
+            exe_path,
+            exe_mtime_ms,
         })
     }
 
@@ -681,6 +698,15 @@ impl DaemonContext {
             proxy_count: rt.profile.proxies.len(),
             chain_count: rt.profile.chains.len(),
             rule_count: rt.profile.rules.len(),
+            pid: std::process::id(),
+            started_at_ms: self.started_at_ms,
+            exe_path: self.exe_path.clone(),
+            ebpf_path: self
+                .ebpf
+                .as_ref()
+                .map(|e| e.ebpf_path().display().to_string()),
+            exe_mtime_ms: self.exe_mtime_ms,
+            ebpf_mtime_ms: self.ebpf.as_ref().and_then(|e| e.ebpf_mtime_ms()),
         }
     }
 }

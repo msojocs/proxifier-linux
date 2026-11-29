@@ -1,8 +1,9 @@
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
@@ -34,6 +35,9 @@ use crate::state::{format_proxifier_bytes, format_proxifier_lifetime, now_ms, Da
 pub struct EbpfRuntime {
     ebpf: Mutex<Ebpf>,
     tuple_map: Mutex<BpfHashMap<MapData, TupleKey, ConnMeta>>,
+    daemon_netns_cookie: u64,
+    ebpf_path: PathBuf,
+    ebpf_mtime_ms: Option<u64>,
 }
 
 impl EbpfRuntime {
@@ -43,10 +47,18 @@ impl EbpfRuntime {
         profile: &ProfileConfig,
         offload_plan: &KernelOffloadPlan,
     ) -> Result<(Arc<Self>, RingBuf<MapData>)> {
-        let bytecode = std::fs::read(ebpf_path).with_context(|| {
+        let resolved_ebpf_path =
+            std::fs::canonicalize(ebpf_path).unwrap_or_else(|_| ebpf_path.to_path_buf());
+        let ebpf_mtime_ms = std::fs::metadata(&resolved_ebpf_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+
+        let bytecode = std::fs::read(&resolved_ebpf_path).with_context(|| {
             format!(
                 "failed to read eBPF object at {} (run `cargo xtask build-ebpf` first)",
-                ebpf_path.display()
+                resolved_ebpf_path.display()
             )
         })?;
         let mut ebpf = Ebpf::load(&bytecode).context("failed to load eBPF ELF bytecode")?;
@@ -55,9 +67,11 @@ impl EbpfRuntime {
             debug!("aya-log not initialized (no eBPF log messages emitted): {err}");
         }
 
+        let daemon_netns_cookie = current_netns_cookie();
+
         // Populate maps BEFORE attaching hooks so the very first intercepted
         // connection sees valid config and anti-loop exemptions.
-        populate_maps(&mut ebpf, profile, offload_plan, true)?;
+        populate_maps(&mut ebpf, profile, offload_plan, true, daemon_netns_cookie)?;
 
         let cgroup_file = File::open(cgroup_path).with_context(|| {
             format!(
@@ -131,14 +145,26 @@ impl EbpfRuntime {
             dns_intercept = profile.dns.enabled,
             udp_intercept = profile.daemon.intercept_udp,
             default_fast = ?offload_plan.default_fast_action,
+            daemon_netns_cookie,
             "eBPF cgroup v2 programs loaded and attached (12 hooks)"
         );
 
         let runtime = Arc::new(Self {
             ebpf: Mutex::new(ebpf),
             tuple_map: Mutex::new(tuple_map),
+            daemon_netns_cookie,
+            ebpf_path: resolved_ebpf_path,
+            ebpf_mtime_ms,
         });
         Ok((runtime, ring_buf))
+    }
+
+    pub fn ebpf_path(&self) -> &Path {
+        &self.ebpf_path
+    }
+
+    pub fn ebpf_mtime_ms(&self) -> Option<u64> {
+        self.ebpf_mtime_ms
     }
 
     /// Re-synchronizes eBPF maps in place on hot profile reload or enable/disable toggle.
@@ -149,7 +175,13 @@ impl EbpfRuntime {
         enabled: bool,
     ) -> Result<()> {
         let mut ebpf = self.ebpf.lock().expect("ebpf lock poisoned");
-        populate_maps(&mut ebpf, profile, offload_plan, enabled)
+        populate_maps(
+            &mut ebpf,
+            profile,
+            offload_plan,
+            enabled,
+            self.daemon_netns_cookie,
+        )
     }
 
     /// Gracefully pauses interception in kernel space before process teardown.
@@ -229,6 +261,7 @@ fn populate_maps(
     profile: &ProfileConfig,
     offload_plan: &KernelOffloadPlan,
     enabled: bool,
+    daemon_netns_cookie: u64,
 ) -> Result<()> {
     // 1. Exempt proxifierd's own PID.
     {
@@ -329,11 +362,66 @@ fn populate_maps(
                 .daemon
                 .stats_report_interval_ms
                 .saturating_mul(1_000_000),
+            daemon_netns_cookie,
         };
         cfg_map.set(0, cfg, 0)?;
     }
 
     Ok(())
+}
+
+/// Queries the kernel network namespace cookie (`SO_NETNS_COOKIE`) of the current process.
+///
+/// Returns `0` if the kernel does not support `SO_NETNS_COOKIE` (< Linux 5.12),
+/// in which case eBPF cross-netns bypass is disabled gracefully.
+fn current_netns_cookie() -> u64 {
+    // `SO_NETNS_COOKIE` is 71 on Linux (asm-generic/socket.h).
+    const SO_NETNS_COOKIE: libc::c_int = 71;
+
+    let mut fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    }
+    if fd < 0 {
+        warn!(
+            err = %std::io::Error::last_os_error(),
+            "failed to create probe socket for SO_NETNS_COOKIE; cross-netns bypass disabled"
+        );
+        return 0;
+    }
+
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_NETNS_COOKIE,
+            (&mut cookie as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    let err = if rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        libc::close(fd);
+    }
+
+    if let Some(err) = err {
+        warn!("getsockopt(SO_NETNS_COOKIE) failed ({err}); cross-netns bypass disabled");
+        return 0;
+    }
+    if len as usize != std::mem::size_of::<u64>() {
+        warn!(
+            len,
+            "unexpected SO_NETNS_COOKIE length; cross-netns bypass disabled"
+        );
+        return 0;
+    }
+    cookie
 }
 
 fn getsockopt_conn_meta(stream: &TcpStream) -> Option<ConnMeta> {
@@ -576,4 +664,18 @@ pub fn spawn_ringbuf_consumer(ring_buf: RingBuf<MapData>, ctx: Arc<DaemonContext
             guard.clear_ready();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_nonzero_netns_cookie() {
+        let cookie = current_netns_cookie();
+        assert_ne!(
+            cookie, 0,
+            "SO_NETNS_COOKIE should return a non-zero cookie on Linux 5.12+"
+        );
+    }
 }
