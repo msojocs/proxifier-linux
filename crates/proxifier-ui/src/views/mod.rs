@@ -96,7 +96,6 @@ pub struct ProxifierApp {
 
     // Connection assistant & settings inputs
     pub socket_input: Entity<InputState>,
-    pub set_outbound_iface_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub set_connect_timeout: Entity<InputState>,
 
     // Connections filters & table layout
@@ -179,10 +178,6 @@ impl ProxifierApp {
             InputState::new(window, cx)
                 .placeholder("/run/proxifier/daemon.sock or /tmp/proxifier.sock")
                 .default_value(initial_socket)
-        });
-        let set_outbound_iface_select = cx.new(|cx| {
-            let (items, sel) = nic_select_options(initial_lang, None);
-            SelectState::new(items, Some(IndexPath::default().row(sel)), window, cx)
         });
         let set_connect_timeout = cx.new(|cx| {
             InputState::new(window, cx)
@@ -381,7 +376,6 @@ impl ProxifierApp {
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
             socket_input,
-            set_outbound_iface_select,
             set_connect_timeout,
             conn_search,
             conn_sort: None,
@@ -1226,19 +1220,7 @@ impl ProxifierApp {
                                 if tab == NavTab::Settings
                                     && let Some(ref prof) = this.state.profile
                                 {
-                                    let (nic_items, nic_sel) = nic_select_options(
-                                        this.lang,
-                                        prof.daemon.outbound_interface.as_deref(),
-                                    );
                                     let timeout = prof.daemon.connect_timeout_secs.to_string();
-                                    this.set_outbound_iface_select.update(cx, |s, cx| {
-                                        s.set_items(nic_items, window, cx);
-                                        s.set_selected_index(
-                                            Some(IndexPath::default().row(nic_sel)),
-                                            window,
-                                            cx,
-                                        );
-                                    });
                                     this.set_connect_timeout
                                         .update(cx, |s, cx| s.set_value(timeout, window, cx));
                                 }

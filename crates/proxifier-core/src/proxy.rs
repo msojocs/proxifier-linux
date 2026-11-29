@@ -43,13 +43,9 @@ pub enum EffectiveInterface {
 }
 
 impl EffectiveInterface {
-    pub fn resolve<'a>(
-        &'a self,
-        proxy_interface: Option<&'a str>,
-        default_interface: Option<&'a str>,
-    ) -> Option<&'a str> {
+    pub fn resolve<'a>(&'a self, proxy_interface: Option<&'a str>) -> Option<&'a str> {
         match self {
-            Self::Inherit => proxy_interface.or(default_interface),
+            Self::Inherit => proxy_interface,
             Self::Bind(interface) => Some(interface),
             Self::SystemDefault => None,
         }
@@ -252,20 +248,9 @@ pub async fn dial_via_proxy(
     target: &TargetAddr,
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
-    dial_via_proxy_with_interface(proxy, target, None, connect_timeout).await
-}
-
-/// Connects to a configured proxy server with optional `SO_BINDTODEVICE` interface binding.
-pub async fn dial_via_proxy_with_interface(
-    proxy: &ProxyServerConfig,
-    target: &TargetAddr,
-    default_interface: Option<&str>,
-    connect_timeout: Duration,
-) -> Result<TcpStream, ProxyError> {
     dial_via_proxy_with_effective_interface(
         proxy,
         target,
-        default_interface,
         &EffectiveInterface::Inherit,
         connect_timeout,
     )
@@ -275,12 +260,11 @@ pub async fn dial_via_proxy_with_interface(
 pub async fn dial_via_proxy_with_effective_interface(
     proxy: &ProxyServerConfig,
     target: &TargetAddr,
-    default_interface: Option<&str>,
     effective_interface: &EffectiveInterface,
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
     let proxy_addr = resolve_proxy_addr(proxy).await?;
-    let iface = effective_interface.resolve(proxy.interface.as_deref(), default_interface);
+    let iface = effective_interface.resolve(proxy.interface.as_deref());
     let stream =
         connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
             .await?;
@@ -488,17 +472,8 @@ impl Socks5UdpSession {
         proxy: &ProxyServerConfig,
         connect_timeout: Duration,
     ) -> Result<Self, ProxyError> {
-        Self::establish_with_interface(proxy, None, connect_timeout).await
-    }
-
-    pub async fn establish_with_interface(
-        proxy: &ProxyServerConfig,
-        default_interface: Option<&str>,
-        connect_timeout: Duration,
-    ) -> Result<Self, ProxyError> {
         Self::establish_with_effective_interface(
             proxy,
-            default_interface,
             &EffectiveInterface::Inherit,
             connect_timeout,
         )
@@ -507,7 +482,6 @@ impl Socks5UdpSession {
 
     pub async fn establish_with_effective_interface(
         proxy: &ProxyServerConfig,
-        default_interface: Option<&str>,
         effective_interface: &EffectiveInterface,
         connect_timeout: Duration,
     ) -> Result<Self, ProxyError> {
@@ -519,7 +493,7 @@ impl Socks5UdpSession {
         }
 
         let proxy_addr = resolve_proxy_addr(proxy).await?;
-        let iface = effective_interface.resolve(proxy.interface.as_deref(), default_interface);
+        let iface = effective_interface.resolve(proxy.interface.as_deref());
         let mut control =
             connect_tcp_with_options(proxy_addr, Some(PROXIFIER_SO_MARK), iface, connect_timeout)
                 .await?;
@@ -819,20 +793,16 @@ mod tests {
     #[test]
     fn resolves_rule_interface_precedence_and_system_default() {
         assert_eq!(
-            EffectiveInterface::Inherit.resolve(Some("proxy0"), Some("global0")),
+            EffectiveInterface::Inherit.resolve(Some("proxy0")),
             Some("proxy0")
         );
+        assert_eq!(EffectiveInterface::Inherit.resolve(None), None);
         assert_eq!(
-            EffectiveInterface::Inherit.resolve(None, Some("global0")),
-            Some("global0")
-        );
-        assert_eq!(
-            EffectiveInterface::Bind("rule0".into())
-                .resolve(Some("proxy0"), Some("global0")),
+            EffectiveInterface::Bind("rule0".into()).resolve(Some("proxy0")),
             Some("rule0")
         );
         assert_eq!(
-            EffectiveInterface::SystemDefault.resolve(Some("proxy0"), Some("global0")),
+            EffectiveInterface::SystemDefault.resolve(Some("proxy0")),
             None
         );
     }

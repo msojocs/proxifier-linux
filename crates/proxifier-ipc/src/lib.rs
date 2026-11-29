@@ -62,8 +62,6 @@ pub struct DaemonStatus {
     pub enabled: bool,
     #[serde(default)]
     pub leak_prevention: bool,
-    #[serde(default)]
-    pub outbound_interface: Option<String>,
     pub ebpf_attached: bool,
     pub dns_enabled: bool,
     pub dns_mode: DnsMode,

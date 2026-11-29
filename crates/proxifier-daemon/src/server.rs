@@ -238,7 +238,6 @@ async fn handle_connection(
     }
 
     // Dial upstream according to rule action.
-    let default_iface = rt.profile.daemon.outbound_interface.as_deref();
     let dial_res: Result<(TcpStream, String)> = match &rule_match.action {
         RuleAction::Direct => {
             // If target was a Fake-IP but rule chose Direct, resolve real IP via local DNS.
@@ -258,7 +257,7 @@ async fn handle_connection(
             let s = connect_tcp_with_options(
                 direct_addr,
                 Some(PROXIFIER_SO_MARK),
-                rule_match.interface.resolve(None, default_iface),
+                rule_match.interface.resolve(None),
                 connect_timeout,
             )
             .await?;
@@ -272,7 +271,6 @@ async fn handle_connection(
             let s = dial_via_proxy_with_effective_interface(
                 proxy_cfg,
                 &proxy_target,
-                default_iface,
                 &rule_match.interface,
                 connect_timeout,
             )

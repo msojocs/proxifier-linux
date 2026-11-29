@@ -1,7 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, Theme, ThemeMode};
 use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled};
@@ -9,7 +8,7 @@ use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled}
 use crate::i18n::Lang;
 use crate::ipc_bridge::UiCommand;
 use crate::state::ActiveModal;
-use crate::views::{parse_nic_selection, ProxifierApp};
+use crate::views::ProxifierApp;
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
@@ -359,18 +358,6 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .flex_wrap()
                         .child(
                             div()
-                                .w(px(150.0))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(lang.t("出站网卡 (SO_BINDTODEVICE):", "Outbound NIC:")),
-                        )
-                        .child(
-                            div()
-                                .w(px(180.0))
-                                .child(Select::new(&app.set_outbound_iface_select).small()),
-                        )
-                        .child(
-                            div()
                                 .w(px(110.0))
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
@@ -388,9 +375,6 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .primary()
                                 .label(lang.t("保存网络设置", "Save Network"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let outbound_interface = parse_nic_selection(
-                                        this.set_outbound_iface_select.read(cx).selected_value(),
-                                    );
                                     let timeout_secs: u64 = this
                                         .set_connect_timeout
                                         .read(cx)
@@ -400,7 +384,6 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         .unwrap_or(10)
                                         .clamp(1, 120);
                                     this.save_profile_mutation(|p| {
-                                        p.daemon.outbound_interface = outbound_interface;
                                         p.daemon.connect_timeout_secs = timeout_secs;
                                     });
                                     cx.notify();

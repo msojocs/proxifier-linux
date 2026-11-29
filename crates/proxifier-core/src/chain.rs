@@ -75,7 +75,6 @@ pub struct ChainManager {
     proxies: HashMap<String, ProxyServerConfig>,
     chains: HashMap<String, ProxyChainConfig>,
     default_timeout: Duration,
-    outbound_interface: Option<String>,
     leak_prevention: bool,
     health: Mutex<HashMap<String, ProxyHealth>>,
     rr_counters: HashMap<String, AtomicUsize>,
@@ -101,7 +100,6 @@ impl ChainManager {
             proxies,
             chains,
             default_timeout: Duration::from_secs(profile.daemon.connect_timeout_secs),
-            outbound_interface: profile.daemon.outbound_interface.clone(),
             leak_prevention: profile.daemon.leak_prevention,
             health: Mutex::new(health),
             rr_counters,
@@ -232,10 +230,7 @@ impl ChainManager {
         // Connect to the first hop with anti-loop SO_MARK and optional SO_BINDTODEVICE.
         let first = hops[0];
         let first_addr = resolve_proxy_addr(first).await?;
-        let first_iface = effective_interface.resolve(
-            first.interface.as_deref(),
-            self.outbound_interface.as_deref(),
-        );
+        let first_iface = effective_interface.resolve(first.interface.as_deref());
         let mut stream = connect_tcp_with_options(
             first_addr,
             Some(PROXIFIER_SO_MARK),
@@ -377,7 +372,6 @@ impl ChainManager {
             match dial_via_proxy_with_effective_interface(
                 proxy,
                 target,
-                self.outbound_interface.as_deref(),
                 effective_interface,
                 hop_timeout,
             )
@@ -418,7 +412,7 @@ impl ChainManager {
                 let stream = connect_tcp_with_options(
                     addr,
                     Some(PROXIFIER_SO_MARK),
-                    effective_interface.resolve(None, self.outbound_interface.as_deref()),
+                    effective_interface.resolve(None),
                     hop_timeout,
                 )
                 .await?;
@@ -468,10 +462,7 @@ impl ChainManager {
                         && connect_tcp_with_options(
                             addr,
                             Some(PROXIFIER_SO_MARK),
-                            proxy
-                                .interface
-                                .as_deref()
-                                .or(self.outbound_interface.as_deref()),
+                            proxy.interface.as_deref(),
                             Duration::from_secs(5),
                         )
                         .await

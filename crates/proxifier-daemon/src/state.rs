@@ -96,12 +96,8 @@ impl ActiveRuntime {
         let rules = CompiledRuleSet::compile(&profile).context("failed to compile rules")?;
         let chains = Arc::new(ChainManager::from_profile(&profile));
         let dns = Arc::new(
-            DnsEngine::new_with_options(
-                profile.dns.clone(),
-                profile.daemon.outbound_interface.clone(),
-                profile.daemon.leak_prevention,
-            )
-            .context("failed to init DNS")?,
+            DnsEngine::new_with_options(profile.dns.clone(), profile.daemon.leak_prevention)
+                .context("failed to init DNS")?,
         );
         let recheck_task = Arc::clone(&chains).spawn_recheck_loop();
         Arc::clone(&dns).spawn_auto_mode_probe();
@@ -676,7 +672,6 @@ impl DaemonContext {
             config_path: rt.config_path.display().to_string(),
             enabled: self.enabled.load(Ordering::Relaxed),
             leak_prevention: rt.profile.daemon.leak_prevention,
-            outbound_interface: rt.profile.daemon.outbound_interface.clone(),
             ebpf_attached: self.ebpf.is_some(),
             dns_enabled: rt.profile.dns.enabled,
             dns_mode: rt.dns.mode(),

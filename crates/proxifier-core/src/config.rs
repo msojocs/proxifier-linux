@@ -82,9 +82,6 @@ pub struct DaemonConfig {
     /// Upstream connection timeout in seconds.
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
-    /// Optional outbound network interface name for `SO_BINDTODEVICE` (e.g. `eth0`, `wg0`).
-    #[serde(default)]
-    pub outbound_interface: Option<String>,
     /// Strict Leak Prevention / Kill-Switch (Fail-Close) mode.
     /// Prevents direct fallback on proxy/chain failure and blocks non-proxy leaks.
     #[serde(default)]
@@ -155,7 +152,6 @@ impl Default for DaemonConfig {
             track_direct_stats: true,
             stats_report_interval_ms: default_stats_interval_ms(),
             connect_timeout_secs: default_connect_timeout_secs(),
-            outbound_interface: None,
             leak_prevention: false,
             ipc_allowed_group: default_ipc_allowed_group(),
             detect_connection_loop: true,
@@ -584,6 +580,19 @@ type = "direct"
             cfg.rules[0].interface_unavailable,
             InterfaceUnavailableBehavior::UseSystemDefault
         );
+    }
+
+    #[test]
+    fn ignores_removed_global_outbound_interface() {
+        let cfg = ProfileConfig::from_toml_str(
+            r#"
+[daemon]
+outbound_interface = "eth0"
+"#,
+        )
+        .unwrap();
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("outbound_interface"));
     }
 
     #[test]

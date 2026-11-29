@@ -347,9 +347,6 @@ async fn main() -> Result<()> {
                     "OFF (Fail-Open)"
                 }
             );
-            if let Some(ref iface) = s.outbound_interface {
-                println!("  Outbound NIC:  {iface}");
-            }
             println!("  eBPF Attached: {}", s.ebpf_attached);
             println!(
                 "  DNS Engine:    enabled={}, mode={:?}, proxy_dns_active={}",

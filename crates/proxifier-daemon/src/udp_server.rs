@@ -258,7 +258,6 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         let sessions_clone = Arc::clone(&sessions);
         let ctx_clone = Arc::clone(&ctx);
         let connect_timeout = Duration::from_secs(rt.profile.daemon.connect_timeout_secs);
-        let outbound_iface = rt.profile.daemon.outbound_interface.clone();
         let rule_interface = rule_match.interface.clone();
 
         tokio::spawn(async move {
@@ -268,7 +267,6 @@ async fn udp_accept_loop(listener: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
                 target,
                 orig_dst,
                 udp_proxy,
-                outbound_iface,
                 rule_interface,
                 connect_timeout,
                 rx,
@@ -311,7 +309,6 @@ async fn run_udp_session(
     target: TargetAddr,
     orig_dst: SocketAddr,
     udp_proxy: Option<proxifier_core::config::ProxyServerConfig>,
-    outbound_iface: Option<String>,
     rule_interface: EffectiveInterface,
     connect_timeout: Duration,
     mut rx_from_client: mpsc::Receiver<Vec<u8>>,
@@ -354,7 +351,6 @@ async fn run_udp_session(
     if let Some(proxy_cfg) = udp_proxy {
         let session = match Socks5UdpSession::establish_with_effective_interface(
             &proxy_cfg,
-            outbound_iface.as_deref(),
             &rule_interface,
             connect_timeout,
         )
@@ -408,7 +404,7 @@ async fn run_udp_session(
     let Ok(upstream) = bind_udp_with_options(
         bind_addr,
         Some(PROXIFIER_SO_MARK),
-        rule_interface.resolve(None, outbound_iface.as_deref()),
+        rule_interface.resolve(None),
     ) else {
         return (0, 0, ConnectionStatus::Error);
     };
