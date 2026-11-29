@@ -11,7 +11,7 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, TextareaState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
@@ -158,13 +158,14 @@ pub struct ProxifierApp {
     pub new_chain_fallback_direct: bool,
     pub new_chain_members: Vec<ProxyChainMember>,
 
-    // Logs filter, verbosity, font size, selection & scroll handles
+    // Logs filter, verbosity, font size & read-only text editors
     pub log_level_filter: Option<String>,
     pub log_verbosity: LogVerbosity,
     pub log_font_size: LogFontSize,
-    pub log_selected_indices: std::collections::BTreeSet<usize>,
-    pub dock_log_scroll: ScrollHandle,
-    pub logs_list_scroll: UniformListScrollHandle,
+    pub dock_log_editor: Entity<TextareaState>,
+    pub page_log_editor: Entity<TextareaState>,
+    pub logs_dirty: bool,
+    pub logs_force_scroll_bottom: bool,
 }
 
 impl ProxifierApp {
@@ -324,6 +325,17 @@ impl ProxifierApp {
             });
         }
 
+        let dock_log_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .context_menu(false)
+        });
+        let page_log_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .context_menu(false)
+        });
+
         // Poll background IPC bridge updates, notification expirations, and
         // terminal connection retention at ~150ms.
         cx.spawn(async move |this, cx| {
@@ -434,9 +446,10 @@ impl ProxifierApp {
             log_level_filter: None,
             log_verbosity: LogVerbosity::Normal,
             log_font_size: LogFontSize::Medium,
-            log_selected_indices: std::collections::BTreeSet::new(),
-            dock_log_scroll: ScrollHandle::new(),
-            logs_list_scroll: UniformListScrollHandle::new(),
+            dock_log_editor,
+            page_log_editor,
+            logs_dirty: false,
+            logs_force_scroll_bottom: false,
         }
     }
 
@@ -488,25 +501,14 @@ impl ProxifierApp {
                 for l in logs.into_iter().take(MAX_UI_LOGS) {
                     self.state.logs.push_back(l);
                 }
-                self.scroll_logs_to_bottom();
+                self.logs_dirty = true;
+                self.logs_force_scroll_bottom = true;
             }
             BridgeUpdate::Event(ev) => {
                 let is_log = matches!(ev, proxifier_ipc::DaemonEvent::Log { .. });
-                let (follow_dock, follow_page) = if is_log {
-                    let row_h = self.log_font_size.row_height_px();
-                    (
-                        is_scroll_last_line_visible(&self.dock_log_scroll, row_h),
-                        is_uniform_list_last_line_visible(&self.logs_list_scroll, row_h),
-                    )
-                } else {
-                    (false, false)
-                };
                 self.state.apply_event(ev);
-                if follow_dock {
-                    self.dock_log_scroll.scroll_to_bottom();
-                }
-                if follow_page {
-                    self.logs_list_scroll.scroll_to_bottom();
+                if is_log {
+                    self.logs_dirty = true;
                 }
             }
             BridgeUpdate::Ack(msg) => {
@@ -569,11 +571,18 @@ impl ProxifierApp {
         }
     }
 
-    fn scroll_logs_to_bottom(&self) {
-        self.dock_log_scroll.scroll_to_bottom();
-        if !self.state.logs.is_empty() {
-            self.logs_list_scroll.scroll_to_bottom();
+    pub fn mark_logs_dirty(&mut self, force_bottom: bool) {
+        self.logs_dirty = true;
+        if force_bottom {
+            self.logs_force_scroll_bottom = true;
         }
+    }
+
+    fn sync_log_editors(&mut self, force_bottom: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dock_text = logs::format_visible_logs_text(self, Some(200));
+        let page_text = logs::format_visible_logs_text(self, None);
+        logs::sync_readonly_log_editor(&self.dock_log_editor, dock_text, force_bottom, window, cx);
+        logs::sync_readonly_log_editor(&self.page_log_editor, page_text, force_bottom, window, cx);
     }
 
     pub fn save_profile_mutation(&mut self, mutate: impl FnOnce(&mut proxifier_core::config::ProfileConfig)) {
@@ -1781,6 +1790,13 @@ impl ProxifierApp {
 
 impl Render for ProxifierApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.logs_dirty {
+            let force_bottom = self.logs_force_scroll_bottom;
+            self.logs_dirty = false;
+            self.logs_force_scroll_bottom = false;
+            self.sync_log_editors(force_bottom, window, cx);
+        }
+
         let theme = cx.theme().clone();
         let lang = self.lang;
         let active_page = match self.active_tab {
@@ -1887,46 +1903,5 @@ impl Render for ProxifierApp {
             )
             .children(modals::render_overlay(self, cx))
             .children(self.render_notifications(cx))
-    }
-}
-
-fn is_within_last_line(offset_y: f32, max_offset_y: f32, row_height: f32) -> bool {
-    if max_offset_y <= 0.0 {
-        return true;
-    }
-    (max_offset_y + offset_y) <= row_height + 4.0
-}
-
-fn is_scroll_last_line_visible(handle: &ScrollHandle, row_height: f32) -> bool {
-    let offset_y: f32 = handle.offset().y.into();
-    let max_offset_y: f32 = handle.max_offset().y.into();
-    is_within_last_line(offset_y, max_offset_y, row_height)
-}
-
-fn is_uniform_list_last_line_visible(handle: &UniformListScrollHandle, row_height: f32) -> bool {
-    let state = handle.0.borrow();
-    if state.deferred_scroll_to_item.is_some() {
-        return true;
-    }
-    let offset_y: f32 = state.base_handle.offset().y.into();
-    let max_offset_y: f32 = state.base_handle.max_offset().y.into();
-    is_within_last_line(offset_y, max_offset_y, row_height)
-}
-
-#[cfg(test)]
-mod scroll_tests {
-    use super::is_within_last_line;
-
-    #[test]
-    fn follows_bottom_only_when_last_line_is_visible() {
-        // Content fits without overflow -> always follow
-        assert!(is_within_last_line(0.0, 0.0, 22.0));
-        // Exactly at bottom -> follow
-        assert!(is_within_last_line(-500.0, 500.0, 22.0));
-        // Last line still partially visible -> follow
-        assert!(is_within_last_line(-485.0, 500.0, 22.0));
-        // User scrolled up past the last line -> do not yank to bottom
-        assert!(!is_within_last_line(-400.0, 500.0, 22.0));
-        assert!(!is_within_last_line(0.0, 500.0, 22.0));
     }
 }

@@ -1,87 +1,163 @@
+use std::ops::Range;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable};
 use gpui_kit::{
-    div, px, uniform_list, ClipboardItem, Context, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, relative, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Styled, Window,
 };
 
 use crate::state::{format_log_timestamp, LogFontSize, LogVerbosity, NotificationKind};
 use crate::views::ProxifierApp;
 
-fn visible_log_indices(app: &ProxifierApp, max_tail: Option<usize>) -> Vec<usize> {
-    let mut indices: Vec<usize> = app
+pub fn format_visible_logs_text(app: &ProxifierApp, max_tail: Option<usize>) -> String {
+    let mut lines: Vec<String> = app
         .state
         .logs
         .iter()
-        .enumerate()
-        .filter(|(_, l)| {
+        .filter(|l| {
             app.log_verbosity.matches_level(&l.level)
                 && app
                     .log_level_filter
                     .as_deref()
                     .is_none_or(|lvl| l.level.eq_ignore_ascii_case(lvl))
         })
-        .map(|(i, _)| i)
+        .map(|e| format!("{} {}", format_log_timestamp(e.timestamp_ms), e.message))
         .collect();
     if let Some(limit) = max_tail
-        && indices.len() > limit
+        && lines.len() > limit
     {
-        indices.drain(0..(indices.len() - limit));
+        lines.drain(0..(lines.len() - limit));
     }
-    indices
+    lines.join("\n")
+}
+
+fn is_within_bottom_line(
+    scroll_y: f64,
+    content_height: f64,
+    viewport_height: f64,
+    line_height: f64,
+) -> bool {
+    if viewport_height <= 0.0 || content_height <= viewport_height {
+        return true;
+    }
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    (max_scroll + scroll_y) <= line_height + 6.0
+}
+
+fn is_editor_at_bottom(s: &TextareaState) -> bool {
+    let viewport_h = f64::from(f32::from(s.input_bounds().size.height));
+    let content_h = s.content_height_f64();
+    let scroll_y = s.scroll_y_f64();
+    let line_h = s
+        .line_height()
+        .map(|h| f64::from(f32::from(h)))
+        .unwrap_or(20.0);
+    is_within_bottom_line(scroll_y, content_h, viewport_h, line_h)
+}
+
+fn adjust_selection_after_update(
+    old_text: &str,
+    new_text: &str,
+    prev_sel: Range<usize>,
+) -> Option<Range<usize>> {
+    if prev_sel.is_empty() || prev_sel.end > old_text.len() {
+        return None;
+    }
+    // Pure append: exact byte range remains valid.
+    if new_text.starts_with(old_text) {
+        return Some(prev_sel);
+    }
+    // Ring-buffer eviction from front: locate the previously selected substring near its old offset.
+    let selected_slice = old_text.get(prev_sel.clone())?;
+    let start = new_text.find(selected_slice)?;
+    let end = start + selected_slice.len();
+    if new_text.is_char_boundary(start) && new_text.is_char_boundary(end) {
+        Some(start..end)
+    } else {
+        None
+    }
+}
+
+pub fn sync_readonly_log_editor(
+    editor: &Entity<TextareaState>,
+    new_text: String,
+    force_bottom: bool,
+    window: &mut Window,
+    cx: &mut Context<ProxifierApp>,
+) {
+    editor.update(cx, |s, cx| {
+        let old_text = s.value().to_string();
+        if old_text == new_text {
+            if force_bottom {
+                s.set_scroll_y_f64(-1e9, cx);
+            }
+            return;
+        }
+
+        let prev_sel = s.selected_range();
+        let prev_rev = s.is_selection_reversed();
+        let prev_scroll = s.scroll_offset();
+        let at_bottom = is_editor_at_bottom(s);
+        let restored_sel = adjust_selection_after_update(&old_text, &new_text, prev_sel);
+
+        s.set_value(new_text, window, cx);
+
+        if let Some(sel) = restored_sel {
+            s.set_selected_range_with_direction(sel, prev_rev, cx);
+            s.set_scroll_offset(prev_scroll, cx);
+        } else if force_bottom || at_bottom {
+            s.set_scroll_y_f64(-1e9, cx);
+        } else {
+            s.set_scroll_offset(prev_scroll, cx);
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_log_context_menu(
     menu: PopupMenu,
     app_entity: gpui_kit::WeakEntity<ProxifierApp>,
+    editor: Entity<TextareaState>,
     lang: crate::i18n::Lang,
     cur_verbosity: LogVerbosity,
     cur_font: LogFontSize,
-    max_tail: Option<usize>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let e_copy = app_entity.clone();
-    let e_select_all = app_entity.clone();
+    let e_select_all = editor.clone();
     let e_clear = app_entity.clone();
     let e_verb = app_entity.clone();
     let e_font = app_entity;
+    let editor_copy = editor;
 
     menu.item(
         PopupMenuItem::new(lang.t("复制", "Copy"))
             .icon(Icon::new(IconName::Copy))
             .on_click(move |_, _, cx| {
+                let selected = editor_copy.read(cx).selected_value().to_string();
+                let text = if !selected.is_empty() {
+                    selected
+                } else {
+                    editor_copy.read(cx).value().to_string()
+                };
+                if text.is_empty() {
+                    return;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let line_count = text.lines().count().max(1);
                 let _ = e_copy.update(cx, |this, cx| {
-                    let visible = visible_log_indices(this, max_tail);
-                    let to_copy: Vec<usize> = if this.log_selected_indices.is_empty() {
-                        visible
-                    } else {
-                        visible
-                            .into_iter()
-                            .filter(|i| this.log_selected_indices.contains(i))
-                            .collect()
-                    };
-                    if to_copy.is_empty() {
-                        return;
-                    }
-                    let text = to_copy
-                        .iter()
-                        .filter_map(|&idx| this.state.logs.get(idx))
-                        .map(|e| format!("{} {}", format_log_timestamp(e.timestamp_ms), e.message))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.state.push_notification(
                         NotificationKind::Info,
                         format!(
                             "{} {} {}",
                             this.lang.t("已复制", "Copied"),
-                            to_copy.len(),
-                            this.lang.t("条日志", "log entries")
+                            line_count,
+                            this.lang.t("行日志", "log lines")
                         ),
                     );
                     cx.notify();
@@ -91,11 +167,9 @@ fn build_log_context_menu(
     .item(
         PopupMenuItem::new(lang.t("选择全部", "Select All"))
             .icon(Icon::new(IconName::CheckCheck))
-            .on_click(move |_, _, cx| {
-                let _ = e_select_all.update(cx, |this, cx| {
-                    let visible = visible_log_indices(this, max_tail);
-                    this.log_selected_indices = visible.into_iter().collect();
-                    cx.notify();
+            .on_click(move |_, window, cx| {
+                e_select_all.update(cx, |s, cx| {
+                    s.select_all(window, cx);
                 });
             }),
     )
@@ -105,7 +179,7 @@ fn build_log_context_menu(
             .on_click(move |_, _, cx| {
                 let _ = e_clear.update(cx, |this, cx| {
                     this.state.logs.clear();
-                    this.log_selected_indices.clear();
+                    this.mark_logs_dirty(false);
                     cx.notify();
                 });
             }),
@@ -132,7 +206,7 @@ fn build_log_context_menu(
                         .on_click(move |_, _, cx| {
                             let _ = e.update(cx, |this, cx| {
                                 this.log_verbosity = lvl;
-                                this.log_selected_indices.clear();
+                                this.mark_logs_dirty(true);
                                 cx.notify();
                             });
                         }),
@@ -175,87 +249,35 @@ pub fn render_compact_log_tail(
     app: &ProxifierApp,
     cx: &Context<ProxifierApp>,
 ) -> impl IntoElement {
-    let theme = cx.theme().clone();
     let lang = app.lang;
     let cur_verbosity = app.log_verbosity;
     let cur_font = app.log_font_size;
     let font_px = cur_font.font_px();
-    let indices = visible_log_indices(app, Some(200));
     let app_weak = cx.entity().downgrade();
+    let editor = app.dock_log_editor.clone();
 
     div()
         .id("dock-log-context-area")
-        .relative()
         .size_full()
         .overflow_hidden()
         .child(
-            v_flex()
-                .id("dock-log-scroll")
-                .size_full()
-                .p_2()
-                .gap_0p5()
-                .overflow_y_scroll()
-                .track_scroll(&app.dock_log_scroll)
-                .children(indices.into_iter().filter_map(|idx| {
-                    let entry = app.state.logs.get(idx)?;
-                    let msg_color = level_text_color(&entry.level, &theme);
-                    let selected = app.log_selected_indices.contains(&idx);
-                    let row_bg = if selected {
-                        theme.accent.opacity(0.28)
-                    } else {
-                        theme.transparent
-                    };
-                    let app_click = app_weak.clone();
-                    Some(
-                        h_flex()
-                            .id(SharedString::from(format!("dock-log-row-{idx}")))
-                            .w_full()
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(row_bg)
-                            .gap_1p5()
-                            .items_center()
-                            .text_size(px(font_px))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = app_click.update(cx, |this, cx| {
-                                    if this.log_selected_indices.len() == 1
-                                        && this.log_selected_indices.contains(&idx)
-                                    {
-                                        this.log_selected_indices.clear();
-                                    } else {
-                                        this.log_selected_indices.clear();
-                                        this.log_selected_indices.insert(idx);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format_log_timestamp(entry.timestamp_ms)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(msg_color)
-                                    .child(entry.message.clone()),
-                            ),
-                    )
-                })),
+            Textarea::new(&app.dock_log_editor)
+                .appearance(false)
+                .bordered(false)
+                .readonly(true)
+                .h(relative(1.0))
+                .w_full()
+                .p_1()
+                .text_size(px(font_px)),
         )
-        .vertical_scrollbar(&app.dock_log_scroll)
         .context_menu(move |menu, window, cx| {
             build_log_context_menu(
                 menu,
                 app_weak.clone(),
+                editor.clone(),
                 lang,
                 cur_verbosity,
                 cur_font,
-                Some(200),
                 window,
                 cx,
             )
@@ -268,10 +290,8 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
     let cur_verbosity = app.log_verbosity;
     let cur_font = app.log_font_size;
     let font_px = cur_font.font_px();
-    let row_h = cur_font.row_height_px();
-    let filtered = visible_log_indices(app, None);
-    let count = filtered.len();
     let app_weak = cx.entity().downgrade();
+    let editor = app.page_log_editor.clone();
 
     v_flex()
         .size_full()
@@ -307,6 +327,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.log_level_filter = lvl_owned.clone();
+                                    this.mark_logs_dirty(true);
                                     cx.notify();
                                 }))
                         }),
@@ -320,7 +341,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .label(lang.t("清空日志", "Clear"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.logs.clear();
-                            this.log_selected_indices.clear();
+                            this.mark_logs_dirty(false);
                             cx.notify();
                         })),
                 ),
@@ -328,92 +349,27 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
         .child(
             div()
                 .id("logs-page-context-area")
-                .relative()
                 .flex_1()
                 .w_full()
                 .overflow_hidden()
-                .child(if count == 0 {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(lang.t("暂无运行日志。", "No log entries recorded yet."))
-                        .into_any_element()
-                } else {
-                    let filtered_clone = filtered.clone();
-                    uniform_list(
-                        "logs-virtual-list",
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let theme = cx.theme().clone();
-                            range
-                                .map(|row| {
-                                    let idx = filtered_clone[row];
-                                    let entry = &this.state.logs[idx];
-                                    let msg_color = level_text_color(&entry.level, &theme);
-                                    let selected = this.log_selected_indices.contains(&idx);
-                                    let row_bg = if selected {
-                                        theme.accent.opacity(0.28)
-                                    } else {
-                                        theme.transparent
-                                    };
-                                    h_flex()
-                                        .id(SharedString::from(format!("log-row-{idx}")))
-                                        .w_full()
-                                        .h(px(row_h))
-                                        .px_3()
-                                        .bg(row_bg)
-                                        .gap_1p5()
-                                        .items_center()
-                                        .text_size(px(font_px))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if this.log_selected_indices.len() == 1
-                                                    && this.log_selected_indices.contains(&idx)
-                                                {
-                                                    this.log_selected_indices.clear();
-                                                } else {
-                                                    this.log_selected_indices.clear();
-                                                    this.log_selected_indices.insert(idx);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format_log_timestamp(entry.timestamp_ms)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_color(msg_color)
-                                                .child(entry.message.clone()),
-                                        )
-                                })
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(&app.logs_list_scroll)
-                    .size_full()
-                    .into_any_element()
-                })
-                .vertical_scrollbar(&app.logs_list_scroll)
+                .child(
+                    Textarea::new(&app.page_log_editor)
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(true)
+                        .h(relative(1.0))
+                        .w_full()
+                        .p_2()
+                        .text_size(px(font_px)),
+                )
                 .context_menu(move |menu, window, cx| {
                     build_log_context_menu(
                         menu,
                         app_weak.clone(),
+                        editor.clone(),
                         lang,
                         cur_verbosity,
                         cur_font,
-                        None,
                         window,
                         cx,
                     )
@@ -421,12 +377,31 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
         )
 }
 
-fn level_text_color(level: &str, theme: &gpui_kit::component::Theme) -> Hsla {
-    if level.eq_ignore_ascii_case("error") {
-        theme.danger
-    } else if level.eq_ignore_ascii_case("warn") {
-        theme.warning
-    } else {
-        theme.foreground
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_editor_bottom_threshold() {
+        assert!(is_within_bottom_line(0.0, 100.0, 200.0, 20.0));
+        assert!(is_within_bottom_line(-300.0, 500.0, 200.0, 20.0));
+        assert!(is_within_bottom_line(-285.0, 500.0, 200.0, 20.0));
+        assert!(!is_within_bottom_line(-200.0, 500.0, 200.0, 20.0));
+    }
+
+    #[test]
+    fn preserves_partial_selection_on_append_and_eviction() {
+        let old = "12:00:01 line one\n12:00:02 github.com:443 open";
+        let appended = "12:00:01 line one\n12:00:02 github.com:443 open\n12:00:03 next";
+        // Select "github.com:443"
+        let start = old.find("github.com:443").unwrap();
+        let sel = start..(start + "github.com:443".len());
+
+        let after_append = adjust_selection_after_update(old, appended, sel.clone()).unwrap();
+        assert_eq!(&appended[after_append], "github.com:443");
+
+        let evicted = "12:00:02 github.com:443 open\n12:00:03 next";
+        let after_evict = adjust_selection_after_update(old, evicted, sel).unwrap();
+        assert_eq!(&evicted[after_evict], "github.com:443");
     }
 }
