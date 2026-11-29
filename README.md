@@ -69,12 +69,12 @@ cargo xtask build
 cargo test --workspace
 ```
 
-运行方式：
+运行方式（正式配置固定为 `/etc/proxifier/config.toml`，安装包会从示例生成；`config.example.toml` 仅供参考或显式开发测试）：
 
 ```bash
 # 完整模式：加载 eBPF 拦截（需要 root 或 CAP_BPF + CAP_NET_ADMIN）
 sudo target/debug/proxifierd \
-  --config config.example.toml \
+  --config /etc/proxifier/config.toml \
   --ebpf-path target/bpfel-unknown-none/release/proxifier-ebpf \
   --ipc-socket /run/proxifier/daemon.sock
 

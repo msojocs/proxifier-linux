@@ -305,21 +305,7 @@ fn find_proxifierd_binary() -> Option<PathBuf> {
 }
 
 fn find_default_config() -> Option<PathBuf> {
-    for candidate in [
-        PathBuf::from("config.example.toml"),
-        PathBuf::from("/etc/proxifier/config.toml"),
-    ] {
-        if let Some(p) = canonical_if_file(candidate) {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
-        && let Some(p) = canonical_if_file(root.join("config.example.toml"))
-    {
-        return Some(p);
-    }
-    None
+    canonical_if_file(PathBuf::from("/etc/proxifier/config.toml"))
 }
 
 fn find_ebpf_object() -> Option<PathBuf> {
@@ -357,7 +343,7 @@ async fn launch_daemon(
         };
         let Some(cfg) = find_default_config() else {
             let _ = tx.send(BridgeUpdate::Error(
-                "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+                "未找到配置文件 (/etc/proxifier/config.toml)".into(),
             ));
             return;
         };
@@ -463,7 +449,7 @@ async fn launch_daemon(
     };
     let Some(cfg) = find_default_config() else {
         let _ = tx.send(BridgeUpdate::Error(
-            "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+            "未找到配置文件 (/etc/proxifier/config.toml)".into(),
         ));
         return;
     };
@@ -603,7 +589,7 @@ async fn restart_daemon(
     };
     let Some(cfg) = find_default_config() else {
         let _ = tx.send(BridgeUpdate::Error(
-            "未找到配置文件 (config.example.toml 或 /etc/proxifier/config.toml)".into(),
+            "未找到配置文件 (/etc/proxifier/config.toml)".into(),
         ));
         return;
     };

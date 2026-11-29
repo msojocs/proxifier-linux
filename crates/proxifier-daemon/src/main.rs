@@ -32,7 +32,7 @@ use crate::udp_server::{bind_udp_listeners, spawn_udp_servers};
 )]
 struct Cli {
     /// Path to TOML profile configuration file
-    #[arg(short, long, default_value = "config.example.toml")]
+    #[arg(short, long, default_value = "/etc/proxifier/config.toml")]
     config: PathBuf,
 
     /// Override cgroup v2 mount path for attaching eBPF programs
@@ -57,6 +57,20 @@ struct Cli {
     /// Log filter directive (e.g. info, debug, proxifier_daemon=debug)
     #[arg(long, default_value = "info")]
     log_level: String,
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_system_config_and_allows_explicit_override() {
+        let cli = Cli::parse_from(["proxifierd"]);
+        assert_eq!(cli.config, PathBuf::from("/etc/proxifier/config.toml"));
+
+        let cli = Cli::parse_from(["proxifierd", "--config", "/tmp/dev.toml"]);
+        assert_eq!(cli.config, PathBuf::from("/tmp/dev.toml"));
+    }
 }
 
 #[tokio::main]
