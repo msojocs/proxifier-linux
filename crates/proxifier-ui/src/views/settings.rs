@@ -7,7 +7,7 @@ use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled}
 
 use crate::i18n::Lang;
 use crate::ipc_bridge::UiCommand;
-use crate::state::ActiveModal;
+use crate::state::{ActiveModal, NotificationKind};
 use crate::views::ProxifierApp;
 
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
@@ -45,7 +45,7 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(lang.t("界面与语言", "Appearance & Language")),
+                        .child(lang.t("常规与界面", "General & Appearance")),
                 )
                 .child(
                     h_flex()
@@ -171,6 +171,77 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                             cx.notify();
                                         })),
                                 ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.4))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(lang.t("开机自启动", "Launch at Login")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(lang.t(
+                                            "登录桌面后自动静默启动，仅显示在系统托盘，不显示主界面",
+                                            "Start silently in the system tray on desktop login without showing the main window",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Switch::new("set-autostart")
+                                .cursor_pointer()
+                                .checked(app.autostart_enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    let next = *checked;
+                                    match crate::autostart::set_enabled(
+                                        next,
+                                        &this.state.socket_path,
+                                    ) {
+                                        Ok(()) => {
+                                            this.autostart_enabled = next;
+                                            let msg = if next {
+                                                this.lang.t(
+                                                    "已开启开机自启动（登录后静默启动到托盘）",
+                                                    "Launch at login enabled (starts silently in system tray)",
+                                                )
+                                            } else {
+                                                this.lang.t(
+                                                    "已关闭开机自启动",
+                                                    "Launch at login disabled",
+                                                )
+                                            };
+                                            this.state
+                                                .push_notification(NotificationKind::Success, msg);
+                                        }
+                                        Err(err) => {
+                                            this.autostart_enabled =
+                                                crate::autostart::is_enabled();
+                                            let msg = format!(
+                                                "{}: {err}",
+                                                this.lang.t(
+                                                    "更新开机自启动设置失败",
+                                                    "Failed to update launch-at-login setting",
+                                                )
+                                            );
+                                            this.state
+                                                .push_notification(NotificationKind::Error, msg);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
                         ),
                 ),
         )

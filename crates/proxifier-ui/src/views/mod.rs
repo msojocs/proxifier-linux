@@ -96,6 +96,7 @@ pub struct ProxifierApp {
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
     pub dark_mode: bool,
+    pub autostart_enabled: bool,
 
     // Connection assistant & settings inputs
     pub socket_input: Entity<InputState>,
@@ -393,6 +394,7 @@ impl ProxifierApp {
             bottom_dock_open: true,
             bottom_dock_tab: BottomDockTab::TrafficGraph,
             dark_mode,
+            autostart_enabled: crate::autostart::is_enabled(),
             socket_input,
             set_connect_timeout,
             conn_search,

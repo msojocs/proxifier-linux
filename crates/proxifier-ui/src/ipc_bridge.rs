@@ -225,9 +225,10 @@ async fn subscription_loop(
     mut sock_rx: watch::Receiver<PathBuf>,
     tx: std_mpsc::Sender<BridgeUpdate>,
 ) {
+    let mut auto_enabled_on_start = false;
     loop {
         let socket_path = sock_rx.borrow_and_update().clone();
-        let (snapshot, mut last_status) = match fetch_full_snapshot(&socket_path).await {
+        let (mut snapshot, mut last_status) = match fetch_full_snapshot(&socket_path).await {
             Ok(snapshot) => {
                 let status_opt = match &snapshot {
                     BridgeUpdate::FullSnapshot { status, .. } => Some(status.clone()),
@@ -246,6 +247,34 @@ async fn subscription_loop(
                 continue;
             }
         };
+
+        if !auto_enabled_on_start {
+            auto_enabled_on_start = true;
+            if last_status.as_ref().is_some_and(|st| !st.enabled) {
+                match IpcClient::connect(&socket_path).await {
+                    Ok(mut client) => match client.request(&IpcRequest::SetEnabled { enabled: true }).await {
+                        Ok(IpcResponse::Ack { .. }) => {
+                            if let Some(ref mut st) = last_status {
+                                st.enabled = true;
+                            }
+                            if let BridgeUpdate::FullSnapshot { ref mut status, .. } = snapshot {
+                                status.enabled = true;
+                            }
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            tracing::warn!("auto-enable interception on startup failed: {message}");
+                        }
+                        Err(err) => {
+                            tracing::warn!("auto-enable interception on startup IPC error: {err}");
+                        }
+                        _ => {}
+                    },
+                    Err(err) => {
+                        tracing::warn!("auto-enable interception on startup connect failed: {err}");
+                    }
+                }
+            }
+        }
 
         let mut last_update_info = last_status.as_ref().and_then(detect_daemon_update);
         let _ = tx.send(BridgeUpdate::Connected);

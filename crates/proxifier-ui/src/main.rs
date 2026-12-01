@@ -1,3 +1,4 @@
+mod autostart;
 mod i18n;
 mod icon;
 mod ipc_bridge;
@@ -14,11 +15,12 @@ use std::time::Duration;
 use clap::Parser;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{px, size, App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::i18n::Lang;
 use crate::icon::application_icon;
-use crate::ipc_bridge::{spawn_ipc_bridge, IpcBridgeHandle, UiCommand};
+use crate::ipc_bridge::{spawn_ipc_bridge, BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::tray::{spawn_system_tray, TrayHandles};
 use crate::views::{ProxifierApp, SharedUpdatesReceiver};
 
@@ -40,6 +42,10 @@ struct Cli {
     /// Start in light theme instead of dark theme
     #[arg(long)]
     light: bool,
+
+    /// Start silently in the system tray without opening the main window
+    #[arg(long, alias = "minimized")]
+    silent: bool,
 }
 
 #[derive(Clone)]
@@ -112,6 +118,13 @@ fn main() {
         .with_target(false)
         .init();
 
+    let start_silent = if cli.silent && cli.no_tray {
+        warn!("--silent ignored because --no-tray is set");
+        false
+    } else {
+        cli.silent
+    };
+
     let initial_lang = Lang::detect();
     let (bridge, updates_rx) = spawn_ipc_bridge(cli.socket.clone());
     let tray_handles = if cli.no_tray {
@@ -153,15 +166,33 @@ fn main() {
                         cx.background_executor()
                             .timer(Duration::from_millis(150))
                             .await;
-                        if !tray_for_restore
+                        let show_requested = tray_for_restore
                             .show_window_requested
-                            .swap(false, Ordering::SeqCst)
-                        {
-                            continue;
-                        }
-                        let activation_token = tray_for_restore.take_activation_token();
+                            .swap(false, Ordering::SeqCst);
+                        let activation_token = if show_requested {
+                            tray_for_restore.take_activation_token()
+                        } else {
+                            None
+                        };
 
                         cx.update(|cx| {
+                            let has_window = !cx.windows().is_empty();
+                            if !has_window
+                                && let Ok(rx) = restore_context.updates_rx.lock()
+                            {
+                                // Drain IPC updates while running headlessly in the tray so
+                                // messages do not accumulate and tray state stays synced.
+                                for msg in rx.try_iter() {
+                                    if let BridgeUpdate::FullSnapshot { status, .. } = msg {
+                                        tray_for_restore.set_enabled(status.enabled);
+                                    }
+                                }
+                            }
+
+                            if !show_requested {
+                                return;
+                            }
+
                             if let Some(handle) = cx.windows().first() {
                                 let _ = handle.update(cx, |_, window, _| {
                                     let activated = activation_token.as_deref().is_some_and(
@@ -184,6 +215,10 @@ fn main() {
                 .detach();
             }
 
-            open_main_window(cx, context, None);
+            if start_silent {
+                info!("started silently in system tray (main window hidden)");
+            } else {
+                open_main_window(cx, context, None);
+            }
         });
 }
