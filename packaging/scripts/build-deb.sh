@@ -16,6 +16,7 @@ mkdir -p \
   "${PKG_DIR}/DEBIAN" \
   "${PKG_DIR}/usr/bin" \
   "${PKG_DIR}/usr/lib/proxifier" \
+  "${PKG_DIR}/usr/share/proxifier" \
   "${PKG_DIR}/etc/proxifier" \
   "${PKG_DIR}/lib/systemd/system" \
   "${PKG_DIR}/usr/lib/sysusers.d" \
@@ -29,7 +30,8 @@ install -m 0755 target/release/proxifier-cli "${PKG_DIR}/usr/bin/proxifier-cli"
 install -m 0755 target/release/proxifier-run "${PKG_DIR}/usr/bin/proxifier-run"
 install -m 0755 target/release/proxifier-ui "${PKG_DIR}/usr/bin/proxifier-ui"
 install -m 0644 target/bpfel-unknown-none/release/proxifier-ebpf "${PKG_DIR}/usr/lib/proxifier/proxifier-ebpf"
-install -m 0640 config.example.toml "${PKG_DIR}/etc/proxifier/config.toml"
+install -m 0660 config.example.toml "${PKG_DIR}/etc/proxifier/config.toml"
+install -m 0644 config.example.toml "${PKG_DIR}/usr/share/proxifier/config.example.toml"
 install -m 0644 packaging/systemd/proxifierd.service "${PKG_DIR}/lib/systemd/system/proxifierd.service"
 install -m 0644 packaging/systemd/proxifier-sysusers.conf "${PKG_DIR}/usr/lib/sysusers.d/proxifier.conf"
 install -m 0644 packaging/systemd/proxifier-tmpfiles.conf "${PKG_DIR}/usr/lib/tmpfiles.d/proxifier.conf"
@@ -60,14 +62,23 @@ cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
 set -e
 systemd-sysusers /usr/lib/sysusers.d/proxifier.conf || true
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/proxifier.conf || true
-chown root:proxifier /etc/proxifier/config.toml || true
-chmod 0640 /etc/proxifier/config.toml || true
+mkdir -p /etc/proxifier
+chown root:proxifier /etc/proxifier || true
+chmod 0775 /etc/proxifier || true
+if [ ! -f /etc/proxifier/config.toml ] && [ -f /usr/share/proxifier/config.example.toml ]; then
+  install -m 0660 -o root -g proxifier /usr/share/proxifier/config.example.toml /etc/proxifier/config.toml || true
+fi
+if [ -f /etc/proxifier/config.toml ]; then
+  chown root:proxifier /etc/proxifier/config.toml || true
+  chmod 0660 /etc/proxifier/config.toml || true
+fi
 chmod 0755 /run/proxifier || true
 if [ -S /run/proxifier/daemon.sock ]; then
   chmod 0666 /run/proxifier/daemon.sock || true
 fi
 systemctl daemon-reload || true
-systemctl enable --now proxifierd || true
+systemctl enable proxifierd || true
+systemctl restart proxifierd || true
 echo "Proxifier for Linux installed. Add your desktop user to the 'proxifier' group:"
 echo "  sudo usermod -aG proxifier \$USER"
 echo "The installer attempted to start the daemon. Log in again after joining the group to enable write access."
@@ -77,8 +88,15 @@ chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
 cat > "${PKG_DIR}/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-systemctl stop proxifierd || true
-systemctl disable proxifierd || true
+case "$1" in
+  remove|deconfigure)
+    systemctl stop proxifierd || true
+    systemctl disable proxifierd || true
+    ;;
+  upgrade)
+    systemctl stop proxifierd || true
+    ;;
+esac
 EOF
 chmod 0755 "${PKG_DIR}/DEBIAN/prerm"
 

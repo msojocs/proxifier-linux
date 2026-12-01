@@ -28,7 +28,7 @@ install -m 0755 target/release/proxifier-cli "${STAGE_DIR}/usr/bin/proxifier-cli
 install -m 0755 target/release/proxifier-run "${STAGE_DIR}/usr/bin/proxifier-run"
 install -m 0755 target/release/proxifier-ui "${STAGE_DIR}/usr/bin/proxifier-ui"
 install -m 0644 target/bpfel-unknown-none/release/proxifier-ebpf "${STAGE_DIR}/usr/lib/proxifier/proxifier-ebpf"
-install -m 0640 config.example.toml "${STAGE_DIR}/etc/proxifier/config.toml"
+install -m 0660 config.example.toml "${STAGE_DIR}/etc/proxifier/config.toml"
 install -m 0644 packaging/systemd/proxifierd.service "${STAGE_DIR}/usr/lib/systemd/system/proxifierd.service"
 install -m 0644 packaging/systemd/proxifier-sysusers.conf "${STAGE_DIR}/usr/lib/sysusers.d/proxifier.conf"
 install -m 0644 packaging/systemd/proxifier-tmpfiles.conf "${STAGE_DIR}/usr/lib/tmpfiles.d/proxifier.conf"

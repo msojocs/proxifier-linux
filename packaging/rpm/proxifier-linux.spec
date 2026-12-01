@@ -26,7 +26,7 @@ install -Dm0755 target/release/proxifier-cli %{buildroot}%{_bindir}/proxifier-cl
 install -Dm0755 target/release/proxifier-run %{buildroot}%{_bindir}/proxifier-run
 install -Dm0755 target/release/proxifier-ui %{buildroot}%{_bindir}/proxifier-ui
 install -Dm0644 target/bpfel-unknown-none/release/proxifier-ebpf %{buildroot}%{_prefix}/lib/proxifier/proxifier-ebpf
-install -Dm0640 config.example.toml %{buildroot}%{_sysconfdir}/proxifier/config.toml
+install -Dm0660 config.example.toml %{buildroot}%{_sysconfdir}/proxifier/config.toml
 install -Dm0644 packaging/systemd/proxifierd.service %{buildroot}%{_unitdir}/proxifierd.service
 install -Dm0644 packaging/systemd/proxifier-sysusers.conf %{buildroot}%{_sysusersdir}/proxifier.conf
 install -Dm0644 packaging/systemd/proxifier-tmpfiles.conf %{buildroot}%{_tmpfilesdir}/proxifier.conf
@@ -50,7 +50,7 @@ install -Dm0644 packaging/desktop/proxifier-ui.desktop %{buildroot}%{_datadir}/a
 %{_bindir}/proxifier-run
 %{_bindir}/proxifier-ui
 %{_prefix}/lib/proxifier/proxifier-ebpf
-%config(noreplace) %{_sysconfdir}/proxifier/config.toml
+%attr(0660, root, proxifier) %config(noreplace) %{_sysconfdir}/proxifier/config.toml
 %{_unitdir}/proxifierd.service
 %{_sysusersdir}/proxifier.conf
 %{_tmpfilesdir}/proxifier.conf
