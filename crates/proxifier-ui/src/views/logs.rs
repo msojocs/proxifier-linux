@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::collections::VecDeque;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
@@ -6,33 +6,81 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable};
 use gpui_kit::{
-    div, px, relative, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Styled, Window,
+    div, px, relative, AppContext, ClipboardItem, Context, Entity, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Styled, Window,
 };
 
-use crate::state::{format_log_timestamp, LogFontSize, LogVerbosity, NotificationKind};
+use crate::state::{CachedLog, LogFontSize, LogVerbosity, NotificationKind};
 use crate::views::ProxifierApp;
 
-pub fn format_visible_logs_text(app: &ProxifierApp, max_tail: Option<usize>) -> String {
-    let mut lines: Vec<String> = app
-        .state
-        .logs
-        .iter()
-        .filter(|l| {
-            app.log_verbosity.matches_level(&l.level)
-                && app
-                    .log_level_filter
-                    .as_deref()
-                    .is_none_or(|lvl| l.level.eq_ignore_ascii_case(lvl))
-        })
-        .map(|e| format!("{} {}", format_log_timestamp(e.timestamp_ms), e.message))
-        .collect();
-    if let Some(limit) = max_tail
-        && lines.len() > limit
-    {
-        lines.drain(0..(lines.len() - limit));
+/// Maximum lines rendered in the bottom Live Logs dock.
+pub const DOCK_LOG_TAIL_LINES: usize = 200;
+/// Maximum lines rendered in the full Logs page (matches the retained buffer).
+pub const PAGE_LOG_MAX_LINES: usize = crate::state::MAX_UI_LOGS;
+
+/// A line already present in an editor's document.
+#[derive(Debug, Clone, Copy)]
+struct RenderedLine {
+    /// `CachedLog::seq` of the line.
+    seq: u64,
+    /// Byte length of the line itself (no newline separator).
+    len: usize,
+}
+
+/// Bookkeeping for one read-only log editor. The editor's document is modelled
+/// as `lines.join("\n")`; line metadata is kept so a refresh can tell an
+/// unchanged document from one that moved the ring buffer, without re-formatting
+/// anything.
+#[derive(Debug)]
+pub struct LogTextViewState {
+    initialized: bool,
+    epoch: u64,
+    verbosity: LogVerbosity,
+    level_filter: Option<String>,
+    lines: VecDeque<RenderedLine>,
+    /// Byte length of the editor's current document.
+    bytes: usize,
+}
+
+impl LogTextViewState {
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            epoch: 0,
+            verbosity: LogVerbosity::Normal,
+            level_filter: None,
+            lines: VecDeque::new(),
+            bytes: 0,
+        }
     }
-    lines.join("\n")
+}
+
+impl Default for LogTextViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum LogSyncPlan {
+    /// Nothing changed.
+    Noop,
+    /// Replace the whole document in one `set_value` call on a fresh editor.
+    ///
+    /// This is deliberately also used for ring-buffer evolution: without soft
+    /// wrap (see [`new_log_editor`]) a fresh editor's first layout only shapes
+    /// the visible rows, so a rebuild costs about as much as an incremental
+    /// edit and needs no byte offsets into the editor's document.
+    ///
+    /// `shift` is `Some(bytes)` when the change is ordinary ring-buffer
+    /// evolution and the existing caret/selection should be shifted left by the
+    /// bytes evicted from the front. It is `None` for filter/epoch/editor-drift
+    /// rebuilds, where preserving the old selection would point at unrelated
+    /// text.
+    Rebuild {
+        text: String,
+        lines: Vec<RenderedLine>,
+        shift: Option<usize>,
+    },
 }
 
 fn is_within_bottom_line(
@@ -59,62 +107,218 @@ fn is_editor_at_bottom(s: &TextareaState) -> bool {
     is_within_bottom_line(scroll_y, content_h, viewport_h, line_h)
 }
 
-fn adjust_selection_after_update(
-    old_text: &str,
-    new_text: &str,
-    prev_sel: Range<usize>,
-) -> Option<Range<usize>> {
-    if prev_sel.is_empty() || prev_sel.end > old_text.len() {
-        return None;
+/// Collects the last `max_lines` entries matching the active filters.
+fn collect_visible<'a>(
+    logs: &'a VecDeque<CachedLog>,
+    verbosity: LogVerbosity,
+    level: Option<&str>,
+    max_lines: usize,
+) -> Vec<&'a CachedLog> {
+    let mut visible: Vec<&CachedLog> = logs
+        .iter()
+        .rev()
+        .filter(|l| l.matches(verbosity, level))
+        .take(max_lines)
+        .collect();
+    visible.reverse();
+    visible
+}
+
+/// Decides how to bring `view`'s editor document up to date without re-formatting
+/// the log lines themselves. `editor_bytes` is the editor's actual document
+/// length; if it ever disagrees with the bookkeeping we rebuild instead of
+/// applying an offset that would corrupt the document.
+fn plan_log_sync(
+    view: &LogTextViewState,
+    editor_bytes: usize,
+    logs: &VecDeque<CachedLog>,
+    verbosity: LogVerbosity,
+    level_filter: Option<&str>,
+    max_lines: usize,
+    epoch: u64,
+) -> LogSyncPlan {
+    let desired = collect_visible(logs, verbosity, level_filter, max_lines);
+
+    let filter_changed = view.initialized
+        && (view.verbosity != verbosity || view.level_filter.as_deref() != level_filter);
+    let stale =
+        !view.initialized || filter_changed || view.epoch != epoch || view.bytes != editor_bytes;
+    let desired_last = desired.last().map(|l| l.seq);
+
+    // A previously rendered tail that is no longer the newest tail (or a
+    // wholesale mismatch) cannot be expressed as prefix-removal + append.
+    let divergent = match (view.lines.back(), desired_last) {
+        (Some(rendered), Some(desired)) => desired < rendered.seq,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    if stale || divergent {
+        return rebuild_plan(desired, None);
     }
-    // Pure append: exact byte range remains valid.
-    if new_text.starts_with(old_text) {
-        return Some(prev_sel);
-    }
-    // Ring-buffer eviction from front: locate the previously selected substring near its old offset.
-    let selected_slice = old_text.get(prev_sel.clone())?;
-    let start = new_text.find(selected_slice)?;
-    let end = start + selected_slice.len();
-    if new_text.is_char_boundary(start) && new_text.is_char_boundary(end) {
-        Some(start..end)
+
+    let desired_first = desired.first().map(|l| l.seq);
+    let removed_lines = match desired_first {
+        Some(first) => view.lines.iter().take_while(|l| l.seq < first).count(),
+        // `desired` being empty while lines exist was caught as divergent above.
+        None => view.lines.len(),
+    };
+
+    // Each removed line also drops its trailing newline separator.
+    let remove_prefix_bytes = if removed_lines == 0 {
+        0
+    } else if removed_lines == view.lines.len() {
+        view.bytes
     } else {
-        None
+        view.lines
+            .iter()
+            .take(removed_lines)
+            .map(|l| l.len)
+            .sum::<usize>()
+            + removed_lines
+    };
+
+    let first_new = match view.lines.back() {
+        Some(last) => desired
+            .iter()
+            .position(|l| l.seq > last.seq)
+            .unwrap_or(desired.len()),
+        None => 0,
+    };
+
+    if removed_lines == 0 && first_new == desired.len() {
+        LogSyncPlan::Noop
+    } else {
+        // Evict + append is applied as a rebuild on a fresh editor (see
+        // `LogSyncPlan::Rebuild`).
+        rebuild_plan(desired, Some(remove_prefix_bytes))
     }
 }
 
-pub fn sync_readonly_log_editor(
+fn rebuild_plan(desired: Vec<&CachedLog>, shift: Option<usize>) -> LogSyncPlan {
+    let text = desired
+        .iter()
+        .map(|l| l.display.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines = desired
+        .iter()
+        .map(|l| RenderedLine {
+            seq: l.seq,
+            len: l.display.len(),
+        })
+        .collect();
+    LogSyncPlan::Rebuild { text, lines, shift }
+}
+
+/// Creates a read-only log editor.
+///
+/// Soft wrap stays off. On its first layout a soft-wrapped `gpui-base` editor
+/// measures every line of the document to find its wrap points, shaping several
+/// prefixes per line (its monospace lookup never applies on Linux, where shaped
+/// widths drift from the lookup table). For the 2000-line page that froze the
+/// first frame for ~3.7 s in a debug build (~370 ms release) on every fresh
+/// editor. Unwrapped, the first layout only splits lines and paint shapes the
+/// visible rows (~175 ms debug, ~50 ms release); long lines scroll sideways.
+///
+/// Callers replace the editor with a fresh one whenever the document content
+/// changes (see [`LogSyncPlan::Rebuild`]).
+pub fn new_log_editor(
+    window: &mut Window,
+    cx: &mut Context<ProxifierApp>,
+) -> Entity<TextareaState> {
+    cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .soft_wrap(false)
+            .context_menu(false)
+    })
+}
+
+/// Brings one read-only log editor up to date. Unchanged content only restores
+/// auto-follow; a changed document is assigned to a freshly created editor (see
+/// [`new_log_editor`]) and returned so the caller can swap it in.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_log_view(
     editor: &Entity<TextareaState>,
-    new_text: String,
+    view: &mut LogTextViewState,
+    logs: &VecDeque<CachedLog>,
+    verbosity: LogVerbosity,
+    level_filter: Option<&str>,
+    max_lines: usize,
+    epoch: u64,
     force_bottom: bool,
     window: &mut Window,
     cx: &mut Context<ProxifierApp>,
-) {
-    editor.update(cx, |s, cx| {
-        let old_text = s.value().to_string();
-        if old_text == new_text {
+) -> Option<Entity<TextareaState>> {
+    let editor_bytes = editor.read(cx).value().len();
+    let plan = plan_log_sync(
+        view,
+        editor_bytes,
+        logs,
+        verbosity,
+        level_filter,
+        max_lines,
+        epoch,
+    );
+
+    let new_editor = match plan {
+        LogSyncPlan::Noop => {
             if force_bottom {
-                s.set_scroll_y_f64(-1e9, cx);
+                editor.update(cx, |s, cx| s.set_scroll_y_f64(-1e9, cx));
             }
-            return;
+            None
         }
+        LogSyncPlan::Rebuild { text, lines, shift } => {
+            let (prev_sel, prev_rev, prev_scroll, at_bottom, was_focused) = {
+                let s = editor.read(cx);
+                (
+                    s.selected_range(),
+                    s.is_selection_reversed(),
+                    s.scroll_offset(),
+                    is_editor_at_bottom(s),
+                    s.focus_handle(cx).is_focused(window),
+                )
+            };
+            let new_len = text.len();
+            let new_editor = new_log_editor(window, cx);
+            new_editor.update(cx, |s, cx| {
+                s.set_value(text.as_str(), window, cx);
+                if let Some(shift) = shift {
+                    // Preserve the caret/selection across eviction, matching
+                    // the old incremental behaviour.
+                    let start = prev_sel.start.saturating_sub(shift).min(new_len);
+                    let end = prev_sel.end.saturating_sub(shift).min(new_len);
+                    if start <= end {
+                        s.set_selected_range_with_direction(start..end, prev_rev, cx);
+                    }
+                }
+                if shift.is_some() {
+                    // Keeps the horizontal offset too, which matters now that
+                    // long lines scroll sideways instead of wrapping.
+                    s.set_scroll_offset(prev_scroll, cx);
+                }
+                if force_bottom || at_bottom {
+                    // Only moves y; a deferred x from above is kept.
+                    s.set_scroll_y_f64(-1e9, cx);
+                }
+            });
+            if was_focused {
+                let handle = new_editor.read(cx).focus_handle(cx).clone();
+                window.focus(&handle, cx);
+            }
 
-        let prev_sel = s.selected_range();
-        let prev_rev = s.is_selection_reversed();
-        let prev_scroll = s.scroll_offset();
-        let at_bottom = is_editor_at_bottom(s);
-        let restored_sel = adjust_selection_after_update(&old_text, &new_text, prev_sel);
-
-        s.set_value(new_text, window, cx);
-
-        if let Some(sel) = restored_sel {
-            s.set_selected_range_with_direction(sel, prev_rev, cx);
-            s.set_scroll_offset(prev_scroll, cx);
-        } else if force_bottom || at_bottom {
-            s.set_scroll_y_f64(-1e9, cx);
-        } else {
-            s.set_scroll_offset(prev_scroll, cx);
+            view.lines = lines.into_iter().collect();
+            view.bytes = new_len;
+            Some(new_editor)
         }
-    });
+    };
+
+    view.initialized = true;
+    view.epoch = epoch;
+    view.verbosity = verbosity;
+    view.level_filter = level_filter.map(str::to_string);
+
+    new_editor
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,10 +380,11 @@ fn build_log_context_menu(
     .item(
         PopupMenuItem::new(lang.t("清空", "Clear"))
             .icon(Icon::new(IconName::Trash))
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 let _ = e_clear.update(cx, |this, cx| {
-                    this.state.logs.clear();
+                    this.state.clear_logs();
                     this.mark_logs_dirty(false);
+                    this.sync_visible_logs(window, cx);
                     cx.notify();
                 });
             }),
@@ -203,10 +408,11 @@ fn build_log_context_menu(
                 m = m.item(
                     PopupMenuItem::new(label)
                         .checked(cur_verbosity == lvl)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let _ = e.update(cx, |this, cx| {
                                 this.log_verbosity = lvl;
                                 this.mark_logs_dirty(true);
+                                this.sync_visible_logs(window, cx);
                                 cx.notify();
                             });
                         }),
@@ -325,9 +531,10 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     ButtonVariant::Secondary
                                 })
                                 .label(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.log_level_filter = lvl_owned.clone();
                                     this.mark_logs_dirty(true);
+                                    this.sync_visible_logs(window, cx);
                                     cx.notify();
                                 }))
                         }),
@@ -339,9 +546,10 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         .xsmall()
                         .outline()
                         .label(lang.t("清空日志", "Clear"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.logs.clear();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.state.clear_logs();
                             this.mark_logs_dirty(false);
+                            this.sync_visible_logs(window, cx);
                             cx.notify();
                         })),
                 ),
@@ -381,6 +589,36 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
 mod tests {
     use super::*;
 
+    fn cached(seq: u64) -> CachedLog {
+        CachedLog {
+            seq,
+            level: "INFO".into(),
+            display: format!("l{seq}"),
+        }
+    }
+
+    fn logs(range: std::ops::Range<u64>) -> VecDeque<CachedLog> {
+        range.map(cached).collect()
+    }
+
+    fn view_with(range: std::ops::Range<u64>) -> LogTextViewState {
+        let lines: VecDeque<RenderedLine> = range
+            .map(|seq| RenderedLine {
+                seq,
+                len: cached(seq).display.len(),
+            })
+            .collect();
+        let bytes = lines.iter().map(|l| l.len).sum::<usize>() + lines.len().saturating_sub(1);
+        LogTextViewState {
+            initialized: true,
+            epoch: 0,
+            verbosity: LogVerbosity::Normal,
+            level_filter: None,
+            lines,
+            bytes,
+        }
+    }
+
     #[test]
     fn checks_editor_bottom_threshold() {
         assert!(is_within_bottom_line(0.0, 100.0, 200.0, 20.0));
@@ -390,18 +628,126 @@ mod tests {
     }
 
     #[test]
-    fn preserves_partial_selection_on_append_and_eviction() {
-        let old = "12:00:01 line one\n12:00:02 github.com:443 open";
-        let appended = "12:00:01 line one\n12:00:02 github.com:443 open\n12:00:03 next";
-        // Select "github.com:443"
-        let start = old.find("github.com:443").unwrap();
-        let sel = start..(start + "github.com:443".len());
+    fn first_sync_rebuilds_with_truncated_tail() {
+        let logs = logs(0..10);
+        let view = LogTextViewState::new();
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 3, 0);
+        match plan {
+            LogSyncPlan::Rebuild { text, lines, shift } => {
+                assert_eq!(text, "l7\nl8\nl9");
+                assert_eq!(lines.len(), 3);
+                assert_eq!(lines[0].seq, 7);
+                assert_eq!(shift, None);
+            }
+            _ => panic!("expected rebuild"),
+        }
+    }
 
-        let after_append = adjust_selection_after_update(old, appended, sel.clone()).unwrap();
-        assert_eq!(&appended[after_append], "github.com:443");
+    #[test]
+    fn steady_state_rewrites_document_in_one_call() {
+        let logs = logs(0..6);
+        let view = view_with(0..3);
+        // Old document: l0\nl1\nl2 (8 bytes).
+        assert_eq!(view.bytes, 8);
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 10, 0);
+        match plan {
+            LogSyncPlan::Rebuild { text, lines, shift } => {
+                assert_eq!(text, "l0\nl1\nl2\nl3\nl4\nl5");
+                assert_eq!(lines.len(), 6);
+                // Append-only change keeps the existing selection in place.
+                assert_eq!(shift, Some(0));
+            }
+            _ => panic!("expected rebuild"),
+        }
+    }
 
-        let evicted = "12:00:02 github.com:443 open\n12:00:03 next";
-        let after_evict = adjust_selection_after_update(old, evicted, sel).unwrap();
-        assert_eq!(&evicted[after_evict], "github.com:443");
+    #[test]
+    fn eviction_shifts_selection_by_removed_prefix() {
+        let logs = logs(2..8);
+        let view = view_with(0..3);
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 10, 0);
+        match plan {
+            LogSyncPlan::Rebuild { text, lines, shift } => {
+                assert_eq!(text, "l2\nl3\nl4\nl5\nl6\nl7");
+                assert_eq!(lines.len(), 6);
+                // Two evicted lines of 2 bytes plus their newline separators.
+                assert_eq!(shift, Some(6));
+            }
+            _ => panic!("expected rebuild"),
+        }
+    }
+
+    #[test]
+    fn hidden_then_shown_with_unchanged_logs_is_a_noop() {
+        // The view was rendered before hiding; showing it again with the same
+        // ring-buffer content must not rebuild or touch the editor.
+        let logs = logs(2..6);
+        let view = view_with(2..6);
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 4, 0);
+        assert!(matches!(plan, LogSyncPlan::Noop));
+    }
+
+    #[test]
+    fn full_rotation_at_cap_is_a_single_rebuild() {
+        // While hidden the ring buffer can rotate completely. The stale
+        // document cannot be expressed as a cheap append, so one rebuild is
+        // expected (applied to a fresh editor, see `new_log_editor`).
+        let logs = logs(2..8);
+        let view = view_with(0..4);
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 4, 0);
+        match plan {
+            LogSyncPlan::Rebuild { text, lines, shift } => {
+                assert_eq!(text, "l4\nl5\nl6\nl7");
+                assert_eq!(lines.len(), 4);
+                // All four old lines (2 bytes each + separator, no trailing
+                // newline) were evicted.
+                assert_eq!(shift, Some(11));
+            }
+            _ => panic!("expected rebuild"),
+        }
+    }
+
+    #[test]
+    fn filter_or_epoch_change_rebuilds() {
+        let logs = logs(0..3);
+        let view = view_with(0..3);
+        let plan = plan_log_sync(
+            &view,
+            view.bytes,
+            &logs,
+            LogVerbosity::ErrorsOnly,
+            None,
+            10,
+            0,
+        );
+        assert!(matches!(plan, LogSyncPlan::Rebuild { .. }));
+
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 10, 1);
+        assert!(matches!(plan, LogSyncPlan::Rebuild { .. }));
+    }
+
+    #[test]
+    fn no_change_is_a_noop() {
+        let logs = logs(0..3);
+        let view = view_with(0..3);
+        let plan = plan_log_sync(&view, view.bytes, &logs, LogVerbosity::Normal, None, 10, 0);
+        assert!(matches!(plan, LogSyncPlan::Noop));
+    }
+
+    #[test]
+    fn editor_length_mismatch_forces_rebuild() {
+        let logs = logs(0..3);
+        let view = view_with(0..3);
+        // e.g. the editor normalized the document or an edit bypassed us.
+        let plan = plan_log_sync(
+            &view,
+            view.bytes - 1,
+            &logs,
+            LogVerbosity::Normal,
+            None,
+            10,
+            0,
+        );
+        assert!(matches!(plan, LogSyncPlan::Rebuild { .. }));
     }
 }

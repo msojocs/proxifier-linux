@@ -99,6 +99,7 @@ impl LogFontSize {
         }
     }
 
+    #[allow(dead_code)]
     pub fn row_height_px(self) -> f32 {
         match self {
             Self::Small => 20.0,
@@ -141,6 +142,38 @@ pub enum NotificationKind {
     Error,
 }
 
+/// A log line with its display text (timestamp included) pre-rendered once at
+/// insertion time. The UI never re-formats the whole ring buffer on refresh.
+#[derive(Debug, Clone)]
+pub struct CachedLog {
+    /// Monotonic sequence number, unique across clears/resnapshots.
+    pub seq: u64,
+    pub level: String,
+    /// `[MM.DD HH:MM:SS] message`, formatted exactly once.
+    pub display: String,
+}
+
+impl CachedLog {
+    fn new(seq: u64, entry: LogEntry) -> Self {
+        let display = format!(
+            "{} {}",
+            format_log_timestamp(entry.timestamp_ms),
+            entry.message
+        );
+        Self {
+            seq,
+            level: entry.level,
+            display,
+        }
+    }
+
+    /// Level filters applied by the logs page and the live-log dock.
+    pub fn matches(&self, verbosity: LogVerbosity, level_filter: Option<&str>) -> bool {
+        verbosity.matches_level(&self.level)
+            && level_filter.is_none_or(|lvl| self.level.eq_ignore_ascii_case(lvl))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NotificationItem {
     pub id: u64,
@@ -181,7 +214,12 @@ pub struct UiState {
     closed_via_stats: HashMap<String, (u64, u64, u64)>,
     pub traffic_samples: VecDeque<TrafficSample>,
     pub fake_ip_entries: Vec<FakeIpEntry>,
-    pub logs: VecDeque<LogEntry>,
+    pub logs: VecDeque<CachedLog>,
+    /// Bumped whenever the `logs` buffer is cleared or replaced wholesale, so
+    /// views know their rendered text no longer corresponds incrementally.
+    log_epoch: u64,
+    /// Next sequence number assigned to an appended log line.
+    next_log_seq: u64,
     pub checker_running: bool,
     pub checker_results: Vec<ProxyCheckResult>,
     pub simulation: Option<SimulationOutput>,
@@ -210,6 +248,8 @@ impl UiState {
             traffic_samples: VecDeque::with_capacity(MAX_UI_TRAFFIC_SAMPLES),
             fake_ip_entries: Vec::new(),
             logs: VecDeque::with_capacity(256),
+            log_epoch: 0,
+            next_log_seq: 0,
             checker_running: false,
             checker_results: Vec::new(),
             simulation: None,
@@ -461,16 +501,67 @@ impl UiState {
                 message,
                 timestamp_ms,
             } => {
-                if self.logs.len() >= MAX_UI_LOGS {
-                    self.logs.pop_front();
-                }
-                self.logs.push_back(LogEntry {
+                self.append_log(LogEntry {
                     timestamp_ms,
                     level,
                     message,
                 });
             }
         }
+    }
+
+    /// Applies coalesced traffic-counter updates. Entries whose connection is
+    /// no longer in the table are ignored.
+    pub fn apply_connection_updates(&mut self, updates: &[crate::ipc_bridge::ConnectionUpdate]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut by_id: HashMap<u64, (u64, u64)> = updates
+            .iter()
+            .map(|u| (u.conn_id, (u.tx_bytes, u.rx_bytes)))
+            .collect();
+        for conn in &mut self.connections {
+            if let Some((tx_bytes, rx_bytes)) = by_id.remove(&conn.conn_id) {
+                conn.tx_bytes = tx_bytes;
+                conn.rx_bytes = rx_bytes;
+                if by_id.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Appends one log line, formatting its timestamp/display text once and
+    /// evicting the oldest line when the ring buffer is full.
+    pub fn append_log(&mut self, entry: LogEntry) {
+        if self.logs.len() >= MAX_UI_LOGS {
+            self.logs.pop_front();
+        }
+        let seq = self.next_log_seq;
+        self.next_log_seq = self.next_log_seq.wrapping_add(1);
+        self.logs.push_back(CachedLog::new(seq, entry));
+    }
+
+    /// Replaces the whole log buffer (connect / full snapshot). Log lines are
+    /// still formatted exactly once each.
+    pub fn replace_logs(&mut self, entries: Vec<LogEntry>) {
+        self.logs.clear();
+        self.log_epoch = self.log_epoch.wrapping_add(1);
+        let skip = entries.len().saturating_sub(MAX_UI_LOGS);
+        for entry in entries.into_iter().skip(skip) {
+            self.append_log(entry);
+        }
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_epoch = self.log_epoch.wrapping_add(1);
+    }
+
+    /// Changes whenever the buffer was cleared or replaced wholesale; an
+    /// incremental renderer must rebuild when this differs from its own copy.
+    pub fn log_epoch(&self) -> u64 {
+        self.log_epoch
     }
 
     fn recompute_active_count(&mut self) {
@@ -842,6 +933,36 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_connection_updates_patch_known_rows_only() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
+            1, "curl", None, "Direct", 0, 0,
+        )));
+        st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
+            2, "curl", None, "Direct", 0, 0,
+        )));
+
+        st.apply_connection_updates(&[
+            crate::ipc_bridge::ConnectionUpdate {
+                conn_id: 1,
+                tx_bytes: 10,
+                rx_bytes: 20,
+            },
+            // Unknown connections (already closed/pruned) are ignored.
+            crate::ipc_bridge::ConnectionUpdate {
+                conn_id: 99,
+                tx_bytes: 30,
+                rx_bytes: 40,
+            },
+        ]);
+
+        let conn = |id| st.connections.iter().find(|c| c.conn_id == id).unwrap();
+        assert_eq!((conn(1).tx_bytes, conn(1).rx_bytes), (10, 20));
+        assert_eq!((conn(2).tx_bytes, conn(2).rx_bytes), (0, 0));
+        assert!(st.connections.iter().all(|c| c.conn_id != 99));
+    }
+
+    #[test]
     fn filters_connections_and_aggregates_stats() {
         let mut st = UiState::new("/tmp/test.sock".into());
         st.apply_event(DaemonEvent::ConnectionOpened(sample_conn(
@@ -989,5 +1110,69 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MB");
         assert_eq!(format_rate(1024), "1.0 KB/s");
+    }
+
+    fn log_entry(level: &str, message: &str) -> LogEntry {
+        LogEntry {
+            timestamp_ms: 1_700_000_000_000,
+            level: level.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn caches_formatted_log_display_and_evicts_oldest() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        for i in 0..(MAX_UI_LOGS + 5) {
+            st.append_log(log_entry("INFO", &format!("line {i}")));
+        }
+        assert_eq!(st.logs.len(), MAX_UI_LOGS);
+        // Display text is pre-rendered with the classic timestamp prefix.
+        assert!(st.logs.front().unwrap().display.starts_with('['));
+        assert!(st.logs.front().unwrap().display.ends_with("line 5"));
+        assert!(st.logs.back().unwrap().display.ends_with("line 2004"));
+        // Sequence numbers keep increasing across eviction.
+        assert!(st.logs.front().unwrap().seq < st.logs.back().unwrap().seq);
+    }
+
+    #[test]
+    fn replace_and_clear_bump_the_log_epoch() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        st.append_log(log_entry("INFO", "before"));
+        let epoch = st.log_epoch();
+
+        st.replace_logs(vec![log_entry("WARN", "after")]);
+        assert!(st.log_epoch() != epoch);
+        assert_eq!(st.logs.len(), 1);
+        assert_eq!(st.logs[0].level, "WARN");
+
+        let epoch = st.log_epoch();
+        st.clear_logs();
+        assert!(st.logs.is_empty());
+        assert!(st.log_epoch() != epoch);
+    }
+
+    #[test]
+    fn replaces_with_only_the_most_recent_logs() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        let entries = (0..(MAX_UI_LOGS + 10))
+            .map(|i| log_entry("INFO", &format!("snapshot {i}")))
+            .collect();
+        st.replace_logs(entries);
+        assert_eq!(st.logs.len(), MAX_UI_LOGS);
+        assert!(st.logs.front().unwrap().display.ends_with("snapshot 10"));
+    }
+
+    #[test]
+    fn log_level_filters_match_kept_semantics() {
+        let info = CachedLog {
+            seq: 0,
+            level: "INFO".into(),
+            display: String::new(),
+        };
+        assert!(info.matches(LogVerbosity::Normal, None));
+        assert!(!info.matches(LogVerbosity::ErrorsOnly, None));
+        assert!(info.matches(LogVerbosity::Normal, Some("info")));
+        assert!(!info.matches(LogVerbosity::Normal, Some("WARN")));
     }
 }

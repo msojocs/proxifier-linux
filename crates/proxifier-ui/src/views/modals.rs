@@ -930,7 +930,7 @@ fn render_proxy_editor_body(
                                 cx.notify();
                                 return;
                             }
-                            let auth = this.new_proxy_auth_enabled.then(|| ProxyAuthConfig {
+                            let auth = this.new_proxy_auth_enabled.then_some(ProxyAuthConfig {
                                 username,
                                 password,
                                 credential_ref: None,

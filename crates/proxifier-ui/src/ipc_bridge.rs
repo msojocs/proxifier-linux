@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -14,6 +15,27 @@ use proxifier_ipc::{
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 use crate::state::DaemonUpdateInfo;
+
+/// Capacity of the bounded bridge→UI update channel. State updates block the
+/// bridge thread when the UI falls behind (they must never be lost); batched
+/// logs are dropped instead, since losing a few log lines is harmless.
+const BRIDGE_UPDATE_CAPACITY: usize = 1024;
+/// How often coalesced log lines and connection traffic counters are flushed.
+const BRIDGE_BATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// Flush a pending log batch early once it grows to this many lines.
+const BRIDGE_LOG_BATCH_MAX: usize = 512;
+/// Flush coalesced connection updates early once this many connections differ.
+const BRIDGE_CONN_BATCH_MAX: usize = 512;
+
+type UpdateSender = std_mpsc::SyncSender<BridgeUpdate>;
+
+/// Latest byte counters for one connection, coalesced by the bridge thread.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionUpdate {
+    pub conn_id: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
 
 /// Commands sent from the GPUI UI thread (or system tray) to the background Tokio IPC bridge.
 #[derive(Debug)]
@@ -67,6 +89,11 @@ pub enum BridgeUpdate {
         logs: Vec<LogEntry>,
     },
     Event(DaemonEvent),
+    /// Batched log lines, coalesced by the bridge thread. May be dropped under
+    /// backpressure (unlike `Event`, which is never dropped).
+    Logs(Vec<LogEntry>),
+    /// Latest byte counters per connection, coalesced by `conn_id`.
+    ConnectionUpdates(Vec<ConnectionUpdate>),
     Ack(String),
     Error(String),
     CheckResults(Vec<ProxyCheckResult>),
@@ -106,7 +133,9 @@ impl IpcBridgeHandle {
 /// executes interactive UI commands.
 pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Receiver<BridgeUpdate>) {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
-    let (upd_tx, upd_rx) = std_mpsc::channel::<BridgeUpdate>();
+    // Bounded: the UI drains this every 150ms; if it stalls, state updates
+    // apply backpressure instead of growing memory without limit.
+    let (upd_tx, upd_rx) = std_mpsc::sync_channel::<BridgeUpdate>(BRIDGE_UPDATE_CAPACITY);
 
     std::thread::Builder::new()
         .name("proxifier-ipc-bridge".into())
@@ -221,11 +250,43 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
     (IpcBridgeHandle { cmd_tx }, upd_rx)
 }
 
-async fn subscription_loop(
-    mut sock_rx: watch::Receiver<PathBuf>,
-    tx: std_mpsc::Sender<BridgeUpdate>,
-) {
+/// Coalesces the high-frequency daemon events into at most one message per
+/// batch interval: logs are buffered (dropped rather than blocking) and
+/// connection traffic counters are reduced to the latest value per `conn_id`.
+#[derive(Default)]
+struct PendingBatches {
+    logs: Vec<LogEntry>,
+    conn_updates: HashMap<u64, (u64, u64)>,
+}
+
+impl PendingBatches {
+    fn flush(&mut self, tx: &UpdateSender) {
+        if !self.conn_updates.is_empty() {
+            let updates = self
+                .conn_updates
+                .drain()
+                .map(|(conn_id, (tx_bytes, rx_bytes))| ConnectionUpdate {
+                    conn_id,
+                    tx_bytes,
+                    rx_bytes,
+                })
+                .collect();
+            if tx.send(BridgeUpdate::ConnectionUpdates(updates)).is_err() {
+                self.logs.clear();
+                return;
+            }
+        }
+        if !self.logs.is_empty() {
+            let logs = std::mem::take(&mut self.logs);
+            // Logs may be dropped: never block on a UI backlog for them.
+            let _ = tx.try_send(BridgeUpdate::Logs(logs));
+        }
+    }
+}
+
+async fn subscription_loop(mut sock_rx: watch::Receiver<PathBuf>, tx: UpdateSender) {
     let mut auto_enabled_on_start = false;
+    let mut pending = PendingBatches::default();
     loop {
         let socket_path = sock_rx.borrow_and_update().clone();
         let (mut snapshot, mut last_status) = match fetch_full_snapshot(&socket_path).await {
@@ -237,6 +298,7 @@ async fn subscription_loop(
                 (snapshot, status_opt)
             }
             Err(err) => {
+                pending.flush(&tx);
                 let offline_update = detect_offline_daemon_update();
                 let _ = tx.send(BridgeUpdate::Disconnected(err));
                 let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(offline_update));
@@ -277,6 +339,7 @@ async fn subscription_loop(
         }
 
         let mut last_update_info = last_status.as_ref().and_then(detect_daemon_update);
+        pending.flush(&tx);
         let _ = tx.send(BridgeUpdate::Connected);
         let _ = tx.send(snapshot);
         let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(
@@ -289,36 +352,75 @@ async fn subscription_loop(
                 Ok(mut stream) => {
                     let mut update_check_tick = tokio::time::interval(Duration::from_secs(5));
                     update_check_tick.tick().await;
+                    let mut batch_tick = tokio::time::interval(BRIDGE_BATCH_INTERVAL);
+                    batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    batch_tick.tick().await;
                     loop {
                         tokio::select! {
                             ev_res = stream.next_event() => {
                                 match ev_res {
-                                    Ok(ev) => {
-                                        let is_reload = matches!(ev, DaemonEvent::ProfileReloaded { .. });
-                                        if tx.send(BridgeUpdate::Event(ev)).is_err() {
-                                            return;
-                                        }
-                                        if is_reload
-                                            && let Ok(snap) = fetch_full_snapshot(&socket_path).await
-                                        {
-                                            if let BridgeUpdate::FullSnapshot { ref status, .. } = snap {
-                                                last_status = Some(status.clone());
-                                                let next_info = detect_daemon_update(status);
-                                                if next_info != last_update_info {
-                                                    last_update_info = next_info.clone();
-                                                    let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(next_info));
-                                                }
+                                    Ok(ev) => match ev {
+                                        DaemonEvent::Log {
+                                            level,
+                                            message,
+                                            timestamp_ms,
+                                        } => {
+                                            pending.logs.push(LogEntry {
+                                                timestamp_ms,
+                                                level,
+                                                message,
+                                            });
+                                            if pending.logs.len() >= BRIDGE_LOG_BATCH_MAX {
+                                                pending.flush(&tx);
                                             }
-                                            let _ = tx.send(snap);
                                         }
-                                    }
+                                        DaemonEvent::ConnectionUpdated {
+                                            conn_id,
+                                            tx_bytes,
+                                            rx_bytes,
+                                        } => {
+                                            // Keep only the newest counters per connection.
+                                            pending
+                                                .conn_updates
+                                                .insert(conn_id, (tx_bytes, rx_bytes));
+                                            if pending.conn_updates.len() >= BRIDGE_CONN_BATCH_MAX {
+                                                pending.flush(&tx);
+                                            }
+                                        }
+                                        other => {
+                                            let is_reload =
+                                                matches!(other, DaemonEvent::ProfileReloaded { .. });
+                                            // Deliver queued batches before this event.
+                                            pending.flush(&tx);
+                                            if tx.send(BridgeUpdate::Event(other)).is_err() {
+                                                return;
+                                            }
+                                            if is_reload
+                                                && let Ok(snap) = fetch_full_snapshot(&socket_path).await
+                                            {
+                                                if let BridgeUpdate::FullSnapshot { ref status, .. } = snap {
+                                                    last_status = Some(status.clone());
+                                                    let next_info = detect_daemon_update(status);
+                                                    if next_info != last_update_info {
+                                                        last_update_info = next_info.clone();
+                                                        let _ = tx.send(BridgeUpdate::DaemonUpdateAvailable(next_info));
+                                                    }
+                                                }
+                                                let _ = tx.send(snap);
+                                            }
+                                        }
+                                    },
                                     Err(_) => {
+                                        pending.flush(&tx);
                                         let _ = tx.send(BridgeUpdate::Disconnected(
                                             "event stream closed by daemon".into(),
                                         ));
                                         break;
                                     }
                                 }
+                            }
+                            _ = batch_tick.tick() => {
+                                pending.flush(&tx);
                             }
                             _ = update_check_tick.tick() => {
                                 if let Some(ref st) = last_status {
@@ -330,6 +432,7 @@ async fn subscription_loop(
                                 }
                             }
                             _ = sock_rx.changed() => {
+                                pending.flush(&tx);
                                 break;
                             }
                         }
@@ -577,7 +680,7 @@ async fn launch_daemon(
     target_socket: PathBuf,
     sock_tx: watch::Sender<PathBuf>,
     managed_child: Arc<Mutex<Option<Child>>>,
-    tx: std_mpsc::Sender<BridgeUpdate>,
+    tx: UpdateSender,
 ) {
     if dry_run {
         let Some(bin) = find_proxifierd_binary() else {
@@ -780,7 +883,7 @@ async fn restart_daemon(
     current_socket: PathBuf,
     sock_tx: watch::Sender<PathBuf>,
     managed_child: Arc<Mutex<Option<Child>>>,
-    tx: std_mpsc::Sender<BridgeUpdate>,
+    tx: UpdateSender,
 ) {
     let has_managed_dry_run = managed_child
         .lock()
@@ -910,7 +1013,7 @@ async fn update_daemon(
     current_socket: PathBuf,
     sock_tx: watch::Sender<PathBuf>,
     managed_child: Arc<Mutex<Option<Child>>>,
-    tx: std_mpsc::Sender<BridgeUpdate>,
+    tx: UpdateSender,
 ) {
     let has_managed_dry_run = managed_child
         .lock()
@@ -1174,11 +1277,7 @@ async fn fetch_full_snapshot(socket_path: &PathBuf) -> Result<BridgeUpdate, Stri
     })
 }
 
-async fn execute_command(
-    socket_path: PathBuf,
-    cmd: UiCommand,
-    tx: std_mpsc::Sender<BridgeUpdate>,
-) {
+async fn execute_command(socket_path: PathBuf, cmd: UiCommand, tx: UpdateSender) {
     if matches!(cmd, UiCommand::RefreshAll) {
         match fetch_full_snapshot(&socket_path).await {
             Ok(snap) => {
@@ -1464,5 +1563,59 @@ mod tests {
         let info = evaluate_daemon_update(&st, "0.1.0", None, None, false)
             .expect("should detect version mismatch");
         assert!(info.reason_en.contains("0.0.9"));
+    }
+
+    fn log(message: &str) -> LogEntry {
+        LogEntry {
+            timestamp_ms: 1,
+            level: "INFO".into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn batches_logs_and_coalesces_connection_updates() {
+        let (tx, rx) = std_mpsc::sync_channel::<BridgeUpdate>(8);
+        let mut pending = PendingBatches::default();
+        pending.logs.push(log("a"));
+        pending.logs.push(log("b"));
+        pending.conn_updates.insert(7, (1, 2));
+        pending.conn_updates.insert(7, (3, 4));
+
+        pending.flush(&tx);
+        pending.flush(&tx); // nothing pending: no extra messages
+
+        match rx.try_recv().expect("connection batch") {
+            BridgeUpdate::ConnectionUpdates(updates) => {
+                assert_eq!(updates.len(), 1, "per-connection updates are coalesced");
+                assert_eq!(
+                    (updates[0].conn_id, updates[0].tx_bytes, updates[0].rx_bytes),
+                    (7, 3, 4)
+                );
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        match rx.try_recv().expect("log batch") {
+            BridgeUpdate::Logs(logs) => {
+                assert_eq!(logs.len(), 2);
+                assert_eq!(logs[1].message, "b");
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_channel_drops_log_batch_instead_of_blocking() {
+        let (tx, rx) = std_mpsc::sync_channel::<BridgeUpdate>(1);
+        tx.send(BridgeUpdate::Connected).unwrap();
+        let mut pending = PendingBatches::default();
+        pending.logs.push(log("dropped"));
+
+        // Would block forever if logs were sent with a blocking `send`.
+        pending.flush(&tx);
+
+        assert!(matches!(rx.try_recv(), Ok(BridgeUpdate::Connected)));
+        assert!(rx.try_recv().is_err());
     }
 }

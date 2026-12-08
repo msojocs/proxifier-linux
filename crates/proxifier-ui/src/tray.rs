@@ -80,7 +80,7 @@ impl Tray for ProxifierTray {
             return Vec::new();
         };
         let mut data = icon.as_raw().clone();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1);
         }
         vec![ksni::Icon {
