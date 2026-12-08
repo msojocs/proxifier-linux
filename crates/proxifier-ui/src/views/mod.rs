@@ -18,8 +18,7 @@ use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme, ColorName, Disableable, IndexPath, Sizable, Theme, ThemeMode,
-    TitleBar,
+    h_flex, v_flex, ActiveTheme, ColorName, Disableable, IndexPath, Sizable, ThemeMode, TitleBar,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -34,6 +33,7 @@ use proxifier_core::config::{
     RuleConfig,
 };
 
+use crate::appearance::Appearance;
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
@@ -148,7 +148,6 @@ pub struct ProxifierApp {
     pub lang: Lang,
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
-    pub dark_mode: bool,
     pub autostart_enabled: bool,
 
     // Connection assistant & settings inputs
@@ -233,7 +232,6 @@ impl ProxifierApp {
         updates_rx: SharedUpdatesReceiver,
         tray: Option<TrayHandles>,
         initial_lang: Lang,
-        dark_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -459,7 +457,6 @@ impl ProxifierApp {
             lang: initial_lang,
             bottom_dock_open: true,
             bottom_dock_tab: BottomDockTab::TrafficGraph,
-            dark_mode,
             autostart_enabled: crate::autostart::is_enabled(),
             socket_input,
             set_connect_timeout,
@@ -1287,24 +1284,36 @@ impl ProxifierApp {
                                 .cursor_pointer()
                                 .small()
                                 .outline()
-                                .label(if self.dark_mode {
+                                .label(if Appearance::global(cx).is_dark() {
                                     lang.t("亮色", "Light")
                                 } else {
                                     lang.t("暗色", "Dark")
                                 })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dark_mode = !this.dark_mode;
-                                    let mode = if this.dark_mode {
-                                        ThemeMode::Dark
-                                    } else {
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let mut appearance = Appearance::global(cx);
+                                    appearance.mode = if appearance.is_dark() {
                                         ThemeMode::Light
+                                    } else {
+                                        ThemeMode::Dark
                                     };
-                                    Theme::change(mode, Some(window), cx);
-                                    cx.notify();
+                                    this.set_appearance(appearance, cx);
                                 })),
                         ),
                 ),
         )
+    }
+
+    /// Switches the theme mode or accent and remembers the choice for the
+    /// next launch.
+    pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if let Err(err) = appearance.apply_and_save(cx) {
+            let msg = format!(
+                "{}: {err}",
+                self.lang.t("保存外观设置失败", "Failed to save appearance settings")
+            );
+            self.state.push_notification(NotificationKind::Error, msg);
+        }
+        cx.notify();
     }
 
     /// Offset and opacity of the incoming page for the current frame, or

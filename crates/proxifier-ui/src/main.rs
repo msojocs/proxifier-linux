@@ -1,3 +1,4 @@
+mod appearance;
 mod autostart;
 mod i18n;
 mod icon;
@@ -13,11 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{ThemeMode, TitleBar};
 use gpui_kit::{px, size, App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::appearance::Appearance;
 use crate::i18n::Lang;
 use crate::icon::application_icon;
 use crate::ipc_bridge::{spawn_ipc_bridge, BridgeUpdate, IpcBridgeHandle, UiCommand};
@@ -39,7 +41,7 @@ struct Cli {
     #[arg(long)]
     no_tray: bool,
 
-    /// Start in light theme instead of dark theme
+    /// Start in light theme, overriding the saved appearance for this session
     #[arg(long)]
     light: bool,
 
@@ -55,7 +57,6 @@ struct MainWindowContext {
     updates_rx: SharedUpdatesReceiver,
     tray_handles: Option<TrayHandles>,
     initial_lang: Lang,
-    dark_mode: bool,
 }
 
 fn open_main_window(
@@ -91,7 +92,6 @@ fn open_main_window(
                 context.updates_rx,
                 context.tray_handles,
                 lang,
-                context.dark_mode,
                 window,
                 cx,
             )
@@ -134,17 +134,16 @@ fn main() {
     };
 
     let socket_display = cli.socket.display().to_string();
-    let initial_mode = if cli.light {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    };
+    let mut appearance = Appearance::load();
+    if cli.light {
+        appearance.mode = ThemeMode::Light;
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(initial_mode, None, cx);
+            appearance.apply(cx);
             // Closing the main window must leave the tray process alive. Exit is
             // requested explicitly by `--no-tray` close handling or the tray menu.
             cx.set_quit_mode(QuitMode::Explicit);
@@ -155,7 +154,6 @@ fn main() {
                 updates_rx: Arc::new(Mutex::new(updates_rx)),
                 tray_handles,
                 initial_lang,
-                dark_mode: initial_mode == ThemeMode::Dark,
             };
 
             if let Some(tray) = context.tray_handles.as_ref() {

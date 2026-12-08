@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 
 const AUTOSTART_FILENAME: &str = "proxifier-ui.desktop";
 
-/// Returns the XDG autostart directory (`$XDG_CONFIG_HOME/autostart` or `$HOME/.config/autostart`).
-pub fn autostart_dir() -> io::Result<PathBuf> {
+/// Returns the XDG config directory (`$XDG_CONFIG_HOME` or `$HOME/.config`).
+pub fn config_home() -> io::Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         let p = PathBuf::from(xdg);
         if p.is_absolute() {
-            return Ok(p.join("autostart"));
+            return Ok(p);
         }
     }
 
@@ -21,7 +21,12 @@ pub fn autostart_dir() -> io::Result<PathBuf> {
             "neither XDG_CONFIG_HOME nor HOME is set",
         )
     })?;
-    Ok(PathBuf::from(home).join(".config").join("autostart"))
+    Ok(PathBuf::from(home).join(".config"))
+}
+
+/// Returns the XDG autostart directory (`$XDG_CONFIG_HOME/autostart` or `$HOME/.config/autostart`).
+pub fn autostart_dir() -> io::Result<PathBuf> {
+    Ok(config_home()?.join("autostart"))
 }
 
 /// Returns the full path to `~/.config/autostart/proxifier-ui.desktop`.

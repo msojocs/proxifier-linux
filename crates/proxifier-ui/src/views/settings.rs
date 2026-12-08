@@ -2,9 +2,15 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, Theme, ThemeMode};
-use gpui_kit::{div, px, Context, FontWeight, IntoElement, ParentElement, Styled};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, ThemeMode};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, transparent_black, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+};
 
+use crate::appearance::{Accent, Appearance};
 use crate::i18n::Lang;
 use crate::ipc_bridge::UiCommand;
 use crate::state::{ActiveModal, NotificationKind};
@@ -13,6 +19,7 @@ use crate::views::ProxifierApp;
 pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl IntoElement {
     let theme = cx.theme().clone();
     let lang = app.lang;
+    let appearance = Appearance::global(cx);
     let enabled = app
         .state
         .status
@@ -124,15 +131,15 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(lang.t("主题配色", "Color Theme")),
+                                        .child(lang.t("明暗模式", "Light / Dark Mode")),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(lang.t(
-                                            "切换暗色或亮色原生界面主题",
-                                            "Toggle Dark or Light native GPU theme",
+                                            "切换暗色或亮色界面主题，下次启动时沿用",
+                                            "Switch between dark and light themes, kept for the next launch",
                                         )),
                                 ),
                         )
@@ -143,34 +150,66 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     Button::new("set-theme-dark")
                                         .cursor_pointer()
                                         .small()
-                                        .with_variant(if app.dark_mode {
+                                        .with_variant(if appearance.is_dark() {
                                             ButtonVariant::Primary
                                         } else {
                                             ButtonVariant::Secondary
                                         })
                                         .label(lang.t("暗色", "Dark"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.dark_mode = true;
-                                            Theme::change(ThemeMode::Dark, Some(window), cx);
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut appearance = Appearance::global(cx);
+                                            appearance.mode = ThemeMode::Dark;
+                                            this.set_appearance(appearance, cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("set-theme-light")
                                         .cursor_pointer()
                                         .small()
-                                        .with_variant(if !app.dark_mode {
+                                        .with_variant(if !appearance.is_dark() {
                                             ButtonVariant::Primary
                                         } else {
                                             ButtonVariant::Secondary
                                         })
                                         .label(lang.t("亮色", "Light"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.dark_mode = false;
-                                            Theme::change(ThemeMode::Light, Some(window), cx);
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut appearance = Appearance::global(cx);
+                                            appearance.mode = ThemeMode::Light;
+                                            this.set_appearance(appearance, cx);
                                         })),
                                 ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(lang.t("主题色", "Accent Color")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(lang.t(
+                                            "按钮、开关与选中标签使用的强调色，下次启动时沿用",
+                                            "Color of buttons, switches and the selected tab, kept for the next launch",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex().gap_1().children(
+                                Accent::ALL
+                                    .into_iter()
+                                    .map(|accent| accent_swatch(accent, appearance, lang, cx)),
+                            ),
                         ),
                 )
                 .child(
@@ -526,6 +565,36 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                         ),
                 ),
         )
+}
+
+/// A round color swatch that applies `accent` when clicked; the current accent
+/// is ringed in its own color.
+fn accent_swatch(
+    accent: Accent,
+    appearance: Appearance,
+    lang: Lang,
+    cx: &mut Context<ProxifierApp>,
+) -> impl IntoElement + use<> {
+    let color = accent.swatch(appearance.is_dark());
+    let selected = appearance.accent == accent;
+    let label = accent.label(lang);
+    div()
+        .id(SharedString::from(format!("set-accent-{accent:?}")))
+        .p(px(2.0))
+        .rounded_full()
+        .border_2()
+        .border_color(if selected { color } else { transparent_black() })
+        .cursor_pointer()
+        .when(!selected, |el| {
+            el.hover(|s| s.border_color(color.opacity(0.4)))
+        })
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let mut appearance = Appearance::global(cx);
+            appearance.accent = accent;
+            this.set_appearance(appearance, cx);
+        }))
+        .child(div().size(px(18.0)).rounded_full().bg(color))
 }
 
 fn setting_switch_row(
