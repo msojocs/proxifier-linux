@@ -59,20 +59,6 @@ struct Cli {
     log_level: String,
 }
 
-#[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    #[test]
-    fn defaults_to_system_config_and_allows_explicit_override() {
-        let cli = Cli::parse_from(["proxifierd"]);
-        assert_eq!(cli.config, PathBuf::from("/etc/proxifier/config.toml"));
-
-        let cli = Cli::parse_from(["proxifierd", "--config", "/tmp/dev.toml"]);
-        assert_eq!(cli.config, PathBuf::from("/tmp/dev.toml"));
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -213,5 +199,19 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_system_config_and_allows_explicit_override() {
+        let cli = Cli::parse_from(["proxifierd"]);
+        assert_eq!(cli.config, PathBuf::from("/etc/proxifier/config.toml"));
+
+        let cli = Cli::parse_from(["proxifierd", "--config", "/tmp/dev.toml"]);
+        assert_eq!(cli.config, PathBuf::from("/tmp/dev.toml"));
     }
 }

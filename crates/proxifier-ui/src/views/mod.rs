@@ -8,7 +8,7 @@ pub mod settings;
 pub mod traffic;
 
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, TextareaState};
@@ -37,8 +37,7 @@ use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
     format_rate, scan_network_interfaces, ActiveModal, BottomDockTab, ConnSortCol, LogFontSize,
-    LogVerbosity, NavTab, NotificationKind, SimulationOutput, UiState, MAX_UI_LOGS,
-    MAX_UI_TRAFFIC_SAMPLES,
+    LogVerbosity, NavTab, NotificationKind, SimulationOutput, UiState, MAX_UI_TRAFFIC_SAMPLES,
 };
 use crate::tray::TrayHandles;
 
@@ -46,6 +45,30 @@ pub type SharedUpdatesReceiver = Arc<Mutex<std_mpsc::Receiver<BridgeUpdate>>>;
 
 const NIC_AUTO_ZH: &str = "默认 (不绑定)";
 const NIC_AUTO_EN: &str = "Default (Auto)";
+
+/// Minimum interval between two log-editor refreshes. Logs arrive much faster
+/// than a user can read them; coalescing keeps the UI at a few repaints per
+/// second instead of one per event.
+const LOG_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// What a batch of IPC updates requires from the window.
+#[derive(Default, Clone, Copy)]
+struct UpdateEffects {
+    /// Non-log state changed in a way the visible UI must repaint.
+    repaint: bool,
+    /// The log ring buffer changed; subject to visibility and throttling.
+    logs: bool,
+    /// Connection rows changed; only the connections page needs a repaint.
+    connections: bool,
+}
+
+impl UpdateEffects {
+    fn merge(&mut self, other: Self) {
+        self.repaint |= other.repaint;
+        self.logs |= other.logs;
+        self.connections |= other.connections;
+    }
+}
 
 pub fn nic_select_options(
     lang: Lang,
@@ -165,8 +188,11 @@ pub struct ProxifierApp {
     pub log_font_size: LogFontSize,
     pub dock_log_editor: Entity<TextareaState>,
     pub page_log_editor: Entity<TextareaState>,
+    pub dock_log_view: logs::LogTextViewState,
+    pub page_log_view: logs::LogTextViewState,
     pub logs_dirty: bool,
     pub logs_force_scroll_bottom: bool,
+    last_log_sync: Instant,
 }
 
 impl ProxifierApp {
@@ -326,20 +352,12 @@ impl ProxifierApp {
             });
         }
 
-        let dock_log_editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .soft_wrap(true)
-                .context_menu(false)
-        });
-        let page_log_editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .soft_wrap(true)
-                .context_menu(false)
-        });
+        let dock_log_editor = logs::new_log_editor(window, cx);
+        let page_log_editor = logs::new_log_editor(window, cx);
 
         // Poll background IPC bridge updates, notification expirations, and
         // terminal connection retention at ~150ms.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut last_duration_tick_sec = crate::state::current_unix_ms() / 1000;
             loop {
                 cx.background_executor()
@@ -356,24 +374,41 @@ impl ProxifierApp {
                     last_duration_tick_sec = now_sec;
                 }
 
-                let ok = this.update(cx, |app, cx| {
-                    let mut changed = !batch.is_empty();
+                let ok = this.update_in(cx, |app, window, cx| {
+                    let mut effects = UpdateEffects::default();
                     for msg in batch {
-                        app.handle_bridge_update(msg);
+                        effects.merge(app.handle_bridge_update(msg));
                     }
                     if app.state.prune_expired_notifications() {
-                        changed = true;
+                        effects.repaint = true;
                     }
                     if app.state.prune_expired_connections() {
-                        changed = true;
+                        effects.repaint = true;
                     }
                     if second_elapsed
                         && app.active_tab == NavTab::Connections
                         && app.state.has_active_connections()
                     {
-                        changed = true;
+                        effects.repaint = true;
                     }
-                    if changed {
+
+                    // Only repaint for state the currently visible page renders.
+                    let mut repaint = effects.repaint
+                        || (effects.connections && app.active_tab == NavTab::Connections);
+
+                    // Logs are coalesced: only the visible editor is synced, and
+                    // at most once per `LOG_REFRESH_INTERVAL`. The one repaint
+                    // below makes the (inline) textarea draw the new document;
+                    // per-event log storms no longer repaint the whole window.
+                    if (effects.logs || app.logs_dirty)
+                        && app.log_view_visible()
+                        && app.last_log_sync.elapsed() >= LOG_REFRESH_INTERVAL
+                    {
+                        app.sync_visible_logs(window, cx);
+                        repaint = true;
+                    }
+
+                    if repaint {
                         cx.notify();
                     }
                 });
@@ -450,12 +485,25 @@ impl ProxifierApp {
             log_font_size: LogFontSize::Medium,
             dock_log_editor,
             page_log_editor,
+            dock_log_view: logs::LogTextViewState::new(),
+            page_log_view: logs::LogTextViewState::new(),
             logs_dirty: false,
             logs_force_scroll_bottom: false,
+            // Allow the first batch of logs to render immediately.
+            last_log_sync: Instant::now()
+                .checked_sub(LOG_REFRESH_INTERVAL)
+                .unwrap_or_else(Instant::now),
         }
     }
 
-    fn handle_bridge_update(&mut self, msg: BridgeUpdate) {
+    /// Applies one bridge update and reports which parts of the UI it affects.
+    /// Log and connection events are flagged separately so the poll loop can
+    /// repaint only the corresponding visible view.
+    fn handle_bridge_update(&mut self, msg: BridgeUpdate) -> UpdateEffects {
+        let mut effects = UpdateEffects {
+            repaint: true,
+            ..UpdateEffects::default()
+        };
         match msg {
             BridgeUpdate::Connected => {
                 let was_disconnected = !self.state.connected;
@@ -499,19 +547,45 @@ impl ProxifierApp {
                     self.state.traffic_samples.push_back(s);
                 }
                 self.state.fake_ip_entries = fake_ip_entries;
-                self.state.logs.clear();
-                for l in logs.into_iter().take(MAX_UI_LOGS) {
-                    self.state.logs.push_back(l);
-                }
+                self.state.replace_logs(logs);
                 self.logs_dirty = true;
                 self.logs_force_scroll_bottom = true;
+                effects.logs = true;
             }
             BridgeUpdate::Event(ev) => {
-                let is_log = matches!(ev, proxifier_ipc::DaemonEvent::Log { .. });
+                match &ev {
+                    proxifier_ipc::DaemonEvent::Log { .. } => {
+                        effects.repaint = false;
+                        effects.logs = true;
+                    }
+                    proxifier_ipc::DaemonEvent::ConnectionOpened { .. }
+                    | proxifier_ipc::DaemonEvent::ConnectionUpdated { .. }
+                    | proxifier_ipc::DaemonEvent::ConnectionClosed { .. } => {
+                        effects.repaint = false;
+                        effects.connections = true;
+                    }
+                    proxifier_ipc::DaemonEvent::TrafficSample { .. } => {}
+                    proxifier_ipc::DaemonEvent::ProfileReloaded { .. } => {}
+                }
                 self.state.apply_event(ev);
-                if is_log {
+                if effects.logs {
                     self.logs_dirty = true;
                 }
+            }
+            BridgeUpdate::Logs(entries) => {
+                // Already formatted once by the bridge thread's batch; append
+                // straight into the ring buffer.
+                for entry in entries {
+                    self.state.append_log(entry);
+                }
+                self.logs_dirty = true;
+                effects.repaint = false;
+                effects.logs = true;
+            }
+            BridgeUpdate::ConnectionUpdates(updates) => {
+                self.state.apply_connection_updates(&updates);
+                effects.repaint = false;
+                effects.connections = true;
             }
             BridgeUpdate::Ack(msg) => {
                 self.state.toast = Some(msg.clone());
@@ -571,6 +645,7 @@ impl ProxifierApp {
                 self.state.daemon_updating = false;
             }
         }
+        effects
     }
 
     pub fn mark_logs_dirty(&mut self, force_bottom: bool) {
@@ -580,11 +655,67 @@ impl ProxifierApp {
         }
     }
 
-    fn sync_log_editors(&mut self, force_bottom: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let dock_text = logs::format_visible_logs_text(self, Some(200));
-        let page_text = logs::format_visible_logs_text(self, None);
-        logs::sync_readonly_log_editor(&self.dock_log_editor, dock_text, force_bottom, window, cx);
-        logs::sync_readonly_log_editor(&self.page_log_editor, page_text, force_bottom, window, cx);
+    fn page_log_view_visible(&self) -> bool {
+        self.active_tab == NavTab::Logs
+    }
+
+    fn dock_log_view_visible(&self) -> bool {
+        self.bottom_dock_open && self.bottom_dock_tab == BottomDockTab::LiveLogs
+    }
+
+    fn log_view_visible(&self) -> bool {
+        self.page_log_view_visible() || self.dock_log_view_visible()
+    }
+
+    /// Brings the visible log editor(s) up to date. Hidden editors are not
+    /// touched; they resync from the retained ring buffer when shown again.
+    pub fn sync_visible_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let force_bottom = self.logs_force_scroll_bottom;
+        let epoch = self.state.log_epoch();
+        let verbosity = self.log_verbosity;
+        let level_filter = self.log_level_filter.clone();
+        let mut synced = false;
+
+        if self.dock_log_view_visible() {
+            if let Some(editor) = logs::sync_log_view(
+                &self.dock_log_editor,
+                &mut self.dock_log_view,
+                &self.state.logs,
+                verbosity,
+                level_filter.as_deref(),
+                logs::DOCK_LOG_TAIL_LINES,
+                epoch,
+                force_bottom,
+                window,
+                cx,
+            ) {
+                self.dock_log_editor = editor;
+            }
+            synced = true;
+        }
+        if self.page_log_view_visible() {
+            if let Some(editor) = logs::sync_log_view(
+                &self.page_log_editor,
+                &mut self.page_log_view,
+                &self.state.logs,
+                verbosity,
+                level_filter.as_deref(),
+                logs::PAGE_LOG_MAX_LINES,
+                epoch,
+                force_bottom,
+                window,
+                cx,
+            ) {
+                self.page_log_editor = editor;
+            }
+            synced = true;
+        }
+
+        if synced {
+            self.logs_dirty = false;
+            self.logs_force_scroll_bottom = false;
+            self.last_log_sync = Instant::now();
+        }
     }
 
     pub fn save_profile_mutation(&mut self, mutate: impl FnOnce(&mut proxifier_core::config::ProfileConfig)) {
@@ -1277,6 +1408,9 @@ impl ProxifierApp {
                                     this.set_connect_timeout
                                         .update(cx, |s, cx| s.set_value(timeout, window, cx));
                                 }
+                                if tab == NavTab::Logs {
+                                    this.sync_visible_logs(window, cx);
+                                }
                                 cx.notify();
                             }))
                             .child(label)
@@ -1754,9 +1888,10 @@ impl ProxifierApp {
                                         lang.t("实时日志", "Live Logs"),
                                         self.state.logs.len()
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.bottom_dock_tab = BottomDockTab::LiveLogs;
                                         this.bottom_dock_open = true;
+                                        this.sync_visible_logs(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -1771,8 +1906,13 @@ impl ProxifierApp {
                             } else {
                                 lang.t("展开", "Expand")
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.bottom_dock_open = !this.bottom_dock_open;
+                                if this.bottom_dock_open
+                                    && this.bottom_dock_tab == BottomDockTab::LiveLogs
+                                {
+                                    this.sync_visible_logs(window, cx);
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1792,13 +1932,6 @@ impl ProxifierApp {
 
 impl Render for ProxifierApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.logs_dirty {
-            let force_bottom = self.logs_force_scroll_bottom;
-            self.logs_dirty = false;
-            self.logs_force_scroll_bottom = false;
-            self.sync_log_editors(force_bottom, window, cx);
-        }
-
         let theme = cx.theme().clone();
         let lang = self.lang;
         let active_page = match self.active_tab {
@@ -1846,8 +1979,11 @@ impl Render for ProxifierApp {
                                 .xsmall()
                                 .ghost()
                                 .label(lang.t("展开流量图 / 日志", "Expand Graph / Logs"))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.bottom_dock_open = true;
+                                    if this.bottom_dock_tab == BottomDockTab::LiveLogs {
+                                        this.sync_visible_logs(window, cx);
+                                    }
                                     cx.notify();
                                 })),
                         ),
