@@ -14,7 +14,9 @@ pub const MAX_UI_TRAFFIC_SAMPLES: usize = 120;
 pub const MAX_UI_LOGS: usize = 2_000;
 pub const TERMINAL_CONN_RETENTION: Duration = Duration::from_secs(3);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Sidebar tabs, declared in their top-to-bottom sidebar order (the derived
+/// `Ord` follows it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NavTab {
     Connections,
     Traffic,

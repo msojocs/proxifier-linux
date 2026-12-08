@@ -23,9 +23,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
+    div, px, rems, AnimationExt, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, ParentElement, Render, ScrollHandle, SharedString,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{
@@ -50,6 +51,30 @@ const NIC_AUTO_EN: &str = "Default (Auto)";
 /// than a user can read them; coalescing keeps the UI at a few repaints per
 /// second instead of one per event.
 const LOG_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// How long the incoming page slides when switching sidebar tabs.
+const PAGE_SLIDE_DURATION: Duration = Duration::from_millis(220);
+/// How far from its resting position the incoming page starts.
+const PAGE_SLIDE_DISTANCE: f32 = 40.0;
+
+/// Sidebar nav item height and the gap between items, in rems. Fixed so the
+/// selection highlight can be placed from the tab index alone.
+const NAV_ITEM_HEIGHT: f32 = 2.375;
+const NAV_ITEM_GAP: f32 = 0.25;
+/// Close to critically damped: the highlight glides to the new tab without a
+/// visible bounce, and keeps its velocity when retargeted mid-flight.
+const NAV_HIGHLIGHT_SPRING: SpringConfig = SpringConfig::new(500.0, 42.0, 1.0);
+
+/// Starting vertical offset of the incoming page when switching tabs: a tab
+/// above the current one slides the page down into place, a tab below slides
+/// it up.
+fn page_slide_offset(from: NavTab, to: NavTab) -> f32 {
+    match to.cmp(&from) {
+        std::cmp::Ordering::Less => -PAGE_SLIDE_DISTANCE,
+        std::cmp::Ordering::Greater => PAGE_SLIDE_DISTANCE,
+        std::cmp::Ordering::Equal => 0.0,
+    }
+}
 
 /// What a batch of IPC updates requires from the window.
 #[derive(Default, Clone, Copy)]
@@ -114,6 +139,11 @@ pub struct ProxifierApp {
     pub bridge: IpcBridgeHandle,
     pub tray: Option<TrayHandles>,
     pub active_tab: NavTab,
+    /// Running tab-switch transition: when it started and the page's initial
+    /// vertical offset. Timed here rather than with `with_animation`, whose
+    /// state is keyed by element path and would replay when the bottom dock
+    /// toggles and re-parents the page.
+    page_slide: Option<(Instant, f32)>,
     pub active_modal: Option<ActiveModal>,
     pub lang: Lang,
     pub bottom_dock_open: bool,
@@ -424,6 +454,7 @@ impl ProxifierApp {
             bridge,
             tray,
             active_tab: NavTab::Connections,
+            page_slide: None,
             active_modal: None,
             lang: initial_lang,
             bottom_dock_open: true,
@@ -1276,6 +1307,21 @@ impl ProxifierApp {
         )
     }
 
+    /// Offset and opacity of the incoming page for the current frame, or
+    /// `None` once the tab-switch transition has finished. Schedules the next
+    /// frame while the transition runs.
+    fn page_slide_frame(&mut self, window: &Window) -> Option<(f32, f32)> {
+        let (started, from) = self.page_slide?;
+        let t = started.elapsed().as_secs_f32() / PAGE_SLIDE_DURATION.as_secs_f32();
+        if t >= 1.0 {
+            self.page_slide = None;
+            return None;
+        }
+        window.request_animation_frame();
+        let eased = gpui_kit::ease_out_quint()(t);
+        Some((from * (1.0 - eased), eased))
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_conns = self
@@ -1357,6 +1403,39 @@ impl ProxifierApp {
             })
             .unwrap_or_else(|| "DNS: --".into());
 
+        // One highlight shared by all items, so switching tabs slides it from
+        // the old item to the new one. `sidebar_accent` rather than `accent`:
+        // in the light theme `accent` is nearly the sidebar color itself.
+        let selected_ix = nav_items
+            .iter()
+            .position(|(tab, ..)| *tab == self.active_tab)
+            .unwrap_or(0);
+        let highlight_top = rems(selected_ix as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP));
+        let nav_highlight = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(rems(NAV_ITEM_HEIGHT))
+            .rounded_md()
+            .bg(theme.sidebar_accent)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(8.0))
+                    .bottom(px(8.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(theme.sidebar_primary),
+            )
+            .with_spring(
+                "nav-highlight",
+                SpringAnimation::new(NAV_HIGHLIGHT_SPRING)
+                    .to(highlight_top)
+                    .with_epsilon(0.01),
+                |el, top| el.top(top),
+            );
+
         v_flex()
             .w(px(210.0))
             .h_full()
@@ -1367,18 +1446,16 @@ impl ProxifierApp {
             .p_2()
             .child(
                 v_flex()
+                    .relative()
                     .flex_1()
-                    .gap_1()
+                    .gap(rems(NAV_ITEM_GAP))
                     .overflow_y_scrollbar()
+                    // Painted first so it sits under the item labels.
+                    .child(nav_highlight)
                     .children(nav_items.into_iter().map(|(tab, label, badge)| {
                         let selected = self.active_tab == tab;
-                        let bg = if selected {
-                            theme.accent
-                        } else {
-                            theme.transparent
-                        };
                         let fg = if selected {
-                            theme.accent_foreground
+                            theme.sidebar_accent_foreground
                         } else {
                             theme.foreground
                         };
@@ -1386,17 +1463,26 @@ impl ProxifierApp {
                             .id(SharedString::from(format!("nav-{label}")))
                             .flex()
                             .flex_row()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_between()
+                            .h(rems(NAV_ITEM_HEIGHT))
                             .px_3()
-                            .py_2()
                             .rounded_md()
                             .cursor_pointer()
-                            .bg(bg)
                             .text_color(fg)
                             .text_sm()
-                            .hover(|s| s.bg(theme.secondary))
+                            .when(selected, |el| {
+                                el.font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |el| {
+                                el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.5)))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if tab != this.active_tab && !cx.reduce_motion() {
+                                    let offset = page_slide_offset(this.active_tab, tab);
+                                    this.page_slide = Some((Instant::now(), offset));
+                                }
                                 this.active_tab = tab;
                                 if tab == NavTab::Dns {
                                     this.bridge.send(UiCommand::RefreshDnsCache);
@@ -1943,6 +2029,22 @@ impl Render for ProxifierApp {
             NavTab::Logs => logs::render(self, cx).into_any_element(),
             NavTab::Settings => settings::render(self, cx).into_any_element(),
         };
+        // The outer box clips the page while it is offset, so it never draws
+        // over the header or the bottom dock.
+        let page_slide = self.page_slide_frame(window);
+        let active_page = div()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .when_some(page_slide, |el, (offset, opacity)| {
+                        el.top(px(offset)).opacity(opacity)
+                    })
+                    .child(active_page),
+            )
+            .into_any_element();
 
         let center_content = if self.bottom_dock_open {
             v_resizable("proxifier-main-vsplit")
@@ -2041,5 +2143,18 @@ impl Render for ProxifierApp {
             )
             .children(modals::render_overlay(self, cx))
             .children(self.render_notifications(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_slides_down_for_tabs_above_and_up_for_tabs_below() {
+        assert!(page_slide_offset(NavTab::Logs, NavTab::Connections) < 0.0);
+        assert!(page_slide_offset(NavTab::Connections, NavTab::Logs) > 0.0);
+        assert!(page_slide_offset(NavTab::Settings, NavTab::Dns) < 0.0);
+        assert_eq!(page_slide_offset(NavTab::Rules, NavTab::Rules), 0.0);
     }
 }
