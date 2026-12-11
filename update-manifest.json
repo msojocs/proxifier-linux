@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-11T13:34:33Z",
+  "stable": null,
+  "preview": {
+    "tag_name": "preview",
+    "name": "Preview (0.1.0~preview.d1a8638)",
+    "prerelease": true,
+    "published_at": "2026-12-11T13:34:33Z",
+    "html_url": "https://github.com/msojocs/proxifier-linux/releases/tag/preview",
+    "body": "Automated preview build from main (d1a8638).",
+    "assets": [
+      {
+        "name": "proxifier-linux_0.1.0~preview.d1a8638_amd64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0~preview.d1a8638_amd64.deb",
+        "size": 20477928
+      },
+      {
+        "name": "proxifier-linux-0.1.0~preview.d1a8638-x86_64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0~preview.d1a8638-x86_64.tar.gz",
+        "size": 28664176
+      }
+    ]
+  }
+}
