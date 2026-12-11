@@ -12,20 +12,24 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, ColorName, Disableable, IndexPath, Sizable, ThemeMode, TitleBar,
+    WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rems, AnimationExt, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseMoveEvent, ParentElement, Render, ScrollHandle, SharedString,
-    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window,
+    div, px, rems, Anchor, AnimationExt, AppContext, ClipboardItem, Context, Entity,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render,
+    ScrollHandle, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window,
 };
 use proxifier_core::checker::ProxyCheckOptions;
 use proxifier_core::config::{
@@ -417,9 +421,7 @@ impl ProxifierApp {
                     for msg in batch {
                         effects.merge(app.handle_bridge_update(msg));
                     }
-                    if app.state.prune_expired_notifications() {
-                        effects.repaint = true;
-                    }
+                    app.flush_notifications(window, cx);
                     if app.state.prune_expired_connections() {
                         effects.repaint = true;
                     }
@@ -1955,90 +1957,71 @@ impl ProxifierApp {
         None
     }
 
-    fn render_notifications(&mut self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        if self.state.notifications.is_empty() {
-            return None;
+    fn flush_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.state.take_notifications();
+        if pending.is_empty() {
+            return;
         }
-        let theme = cx.theme().clone();
         let lang = self.lang;
-        let items = self.state.notifications.clone();
-
-        Some(
-            v_flex()
-                .absolute()
-                .bottom(px(16.0))
-                .right(px(16.0))
-                .w(px(360.0))
-                .gap_2()
-                .children(items.into_iter().map(|n| {
-                    let nid = n.id;
-                    let (badge, accent_border) = match n.kind {
-                        NotificationKind::Success => (
-                            Tag::color(ColorName::Green)
-                                .xsmall()
-                                .child(lang.t("成功", "OK")),
-                            theme.success,
-                        ),
-                        NotificationKind::Error => (
-                            Tag::color(ColorName::Red)
-                                .xsmall()
-                                .child(lang.t("错误", "ERR")),
-                            theme.danger,
-                        ),
-                        NotificationKind::Warning => (
-                            Tag::color(ColorName::Yellow)
-                                .xsmall()
-                                .child(lang.t("警告", "WARN")),
-                            theme.warning,
-                        ),
-                        NotificationKind::Info => (
-                            Tag::color(ColorName::Blue)
-                                .xsmall()
-                                .child(lang.t("提示", "INFO")),
-                            theme.primary,
-                        ),
-                    };
-
-                    h_flex()
+        for item in pending {
+            let notif_type = match item.kind {
+                NotificationKind::Success => NotificationType::Success,
+                NotificationKind::Error => NotificationType::Error,
+                NotificationKind::Warning => NotificationType::Warning,
+                NotificationKind::Info => NotificationType::Info,
+            };
+            let full_message = item.message;
+            let html = escape_html_for_text_view(&full_message);
+            let view = cx.new(|cx| TextViewState::html(&html, cx).selectable(true));
+            let nid = item.id;
+            let note = Notification::new()
+                .with_type(notif_type)
+                .placement(Anchor::BottomRight)
+                .content(move |_, _, cx| {
+                    let theme = cx.theme();
+                    let view_for_menu = view.clone();
+                    let msg_for_menu = full_message.clone();
+                    div()
+                        .id(SharedString::from(format!("notif-msg-{nid}")))
                         .w_full()
-                        .p_3()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded_md()
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(accent_border)
-                        .shadow_lg()
+                        .min_w_0()
+                        .max_h(px(180.0))
+                        .overflow_y_scrollbar()
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .gap_2()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(badge)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(n.message),
-                                ),
+                            TextView::new(&view)
+                                .selectable(true)
+                                .w_full()
+                                .text_xs()
+                                .text_color(theme.foreground),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("notif-close-{nid}")))
-                                .cursor_pointer()
-                                .xsmall()
-                                .ghost()
-                                .label("✕")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.dismiss_notification(nid);
-                                    cx.notify();
-                                })),
-                        )
-                }))
-                .into_any_element(),
-        )
+                        .context_menu(move |menu, _window, cx| {
+                            let selected = view_for_menu.read(cx).selected_text();
+                            let has_sel = !selected.is_empty();
+                            let all_copy = msg_for_menu.clone();
+                            menu.item(
+                                PopupMenuItem::new(lang.t("复制", "Copy"))
+                                    .disabled(!has_sel)
+                                    .on_click(move |_, _, cx| {
+                                        if !selected.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                selected.clone(),
+                                            ));
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(lang.t("复制全部", "Copy All"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            all_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                        })
+                        .into_any_element()
+                });
+            window.push_notification(note, cx);
+        }
     }
 
     fn render_bottom_dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2139,6 +2122,7 @@ impl ProxifierApp {
 
 impl Render for ProxifierApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_notifications(window, cx);
         let theme = cx.theme().clone();
         let lang = self.lang;
         let active_page = match self.active_tab {
@@ -2263,8 +2247,28 @@ impl Render for ProxifierApp {
                     .child(div().flex_1().h_full().overflow_hidden().child(center_content)),
             )
             .children(modals::render_overlay(self, cx))
-            .children(self.render_notifications(cx))
     }
+}
+
+fn escape_html_for_text_view(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br/>");
+            }
+            '\n' => out.push_str("<br/>"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

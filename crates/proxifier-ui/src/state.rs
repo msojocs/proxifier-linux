@@ -286,6 +286,11 @@ impl UiState {
         }
     }
 
+    pub fn take_notifications(&mut self) -> Vec<NotificationItem> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    #[allow(dead_code)]
     pub fn dismiss_notification(&mut self, id: u64) {
         self.notifications.retain(|n| n.id != id);
     }
@@ -300,10 +305,19 @@ impl UiState {
     }
 
     /// Removes expired notifications and returns `true` if any were pruned.
+    #[allow(dead_code)]
     pub fn prune_expired_notifications(&mut self) -> bool {
+        self.prune_expired_notifications_with_pinned(|_| false)
+    }
+
+    /// Removes expired notifications unless `is_pinned(id)` returns `true`.
+    pub fn prune_expired_notifications_with_pinned(
+        &mut self,
+        is_pinned: impl Fn(u64) -> bool,
+    ) -> bool {
         let before = self.notifications.len();
         self.notifications
-            .retain(|n| n.created_at.elapsed() < n.duration);
+            .retain(|n| is_pinned(n.id) || n.created_at.elapsed() < n.duration);
         self.notifications.len() != before
     }
 
@@ -1184,5 +1198,21 @@ mod tests {
         assert!(!info.matches(LogVerbosity::ErrorsOnly, None));
         assert!(info.matches(LogVerbosity::Normal, Some("info")));
         assert!(!info.matches(LogVerbosity::Normal, Some("WARN")));
+    }
+
+    #[test]
+    fn pinned_notifications_survive_expiry_pruning() {
+        let mut st = UiState::new("/tmp/test.sock".into());
+        st.push_notification(NotificationKind::Error, "line 1\nline 2");
+        st.push_notification(NotificationKind::Info, "transient");
+        let pinned_id = st.notifications[0].id;
+        for n in &mut st.notifications {
+            n.duration = Duration::ZERO;
+        }
+        assert!(st.prune_expired_notifications_with_pinned(|id| id == pinned_id));
+        assert_eq!(st.notifications.len(), 1);
+        assert_eq!(st.notifications[0].id, pinned_id);
+        assert!(st.prune_expired_notifications_with_pinned(|_| false));
+        assert!(st.notifications.is_empty());
     }
 }
