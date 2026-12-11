@@ -27,8 +27,24 @@ use tokio_rustls::TlsConnector;
 use tracing::warn;
 use url::Url;
 
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/msojocs/proxifier-linux/releases?per_page=20";
+const REPO_SLUG: &str = "msojocs/proxifier-linux";
+
+/// Rate-limit-free static manifest endpoints (official raw + CDN/mirror fallbacks).
+const MANIFEST_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/msojocs/proxifier-linux/update-manifest/update-manifest.json",
+    "https://fastly.jsdelivr.net/gh/msojocs/proxifier-linux@update-manifest/update-manifest.json",
+    "https://cdn.jsdelivr.net/gh/msojocs/proxifier-linux@update-manifest/update-manifest.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/msojocs/proxifier-linux/update-manifest/update-manifest.json",
+    "https://ghfast.top/https://raw.githubusercontent.com/msojocs/proxifier-linux/update-manifest/update-manifest.json",
+];
+
+/// Fallback mirror prefixes for `https://github.com/...` URLs when direct access fails.
+const GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+];
+
 const UPDATER_PREFS_FILENAME: &str = "updater.json";
 const MIN_MULTIPART_BYTES: u64 = 256 * 1024;
 const MAX_DOWNLOAD_THREADS: usize = 16;
@@ -146,15 +162,28 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub name: String,
+    #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
     pub published_at: String,
+    #[serde(default)]
     pub html_url: String,
+    #[serde(default)]
     pub body: String,
+    #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpdateManifest {
+    #[serde(default)]
+    stable: Option<ReleaseInfo>,
+    #[serde(default)]
+    preview: Option<ReleaseInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,33 +219,6 @@ impl DownloadProgress {
 pub enum DownloadError {
     Cancelled,
     Failed(String),
-}
-
-#[derive(Debug, Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
-    html_url: String,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GithubAsset {
-    name: String,
-    browser_download_url: String,
-    #[serde(default)]
-    size: u64,
 }
 
 enum MaybeTlsStream {
@@ -385,43 +387,301 @@ async fn http_send_following_redirects(
     Err("too many HTTP redirects".to_string())
 }
 
-/// Checks GitHub Releases for the latest release matching `channel`.
+/// Checks for updates without hitting GitHub's 60 req/hr REST API rate limit:
+/// 1. Tries the static `update-manifest.json` across official raw + CDN/mirror endpoints.
+/// 2. Falls back to GitHub's rate-limit-free web Atom feed + `releases/latest` + `expanded_assets`
+///    (also with mirror domain fallbacks).
 pub async fn check_for_updates(channel: UpdateChannel) -> Result<UpdateCheckResult, String> {
-    check_for_updates_from_url(GITHUB_RELEASES_API, channel, CURRENT_VERSION).await
+    check_for_updates_with_sources(MANIFEST_URLS, channel, CURRENT_VERSION).await
 }
 
-async fn check_for_updates_from_url(
-    api_url: &str,
+async fn check_for_updates_with_sources(
+    manifest_urls: &[&str],
     channel: UpdateChannel,
     current_version: &str,
 ) -> Result<UpdateCheckResult, String> {
-    let headers = vec![(ACCEPT, "application/vnd.github+json".to_string())];
+    let mut errors = Vec::new();
+
+    for url in manifest_urls {
+        match fetch_manifest_from_url(url).await {
+            Ok(manifest) => {
+                return Ok(select_release_from_manifest(
+                    manifest,
+                    channel,
+                    current_version,
+                ));
+            }
+            Err(err) => {
+                warn!(url = *url, error = %err, "update manifest fetch failed, trying next source");
+                errors.push(format!("{url}: {err}"));
+            }
+        }
+    }
+
+    // Fallback to GitHub web Atom feed + expanded_assets (no REST API rate limit).
+    match check_via_github_web_fallback(channel, current_version).await {
+        Ok(result) => Ok(result),
+        Err(web_err) => {
+            errors.push(format!("github-web-fallback: {web_err}"));
+            Err(format!(
+                "all update sources failed (last error: {web_err})"
+            ))
+        }
+    }
+}
+
+async fn fetch_manifest_from_url(url: &str) -> Result<UpdateManifest, String> {
+    let headers = vec![(ACCEPT, "application/json".to_string())];
     let (_, resp) = tokio::time::timeout(
-        Duration::from_secs(20),
-        http_send_following_redirects(Method::GET, api_url, &headers),
+        Duration::from_secs(12),
+        http_send_following_redirects(Method::GET, url, &headers),
     )
     .await
-    .map_err(|_| "update check timed out".to_string())??;
+    .map_err(|_| "request timed out".to_string())??;
 
     if !resp.status().is_success() {
-        return Err(format!("update server returned HTTP {}", resp.status()));
+        return Err(format!("HTTP {}", resp.status()));
     }
 
     let body = resp
         .into_body()
         .collect()
         .await
-        .map_err(|err| format!("failed to read release metadata: {err}"))?
+        .map_err(|err| format!("failed to read manifest body: {err}"))?
         .to_bytes();
 
-    let releases: Vec<GithubRelease> = serde_json::from_slice(&body)
-        .map_err(|err| format!("failed to parse release metadata: {err}"))?;
-
-    Ok(select_release_from_list(releases, channel, current_version))
+    serde_json::from_slice::<UpdateManifest>(&body)
+        .map_err(|err| format!("failed to parse manifest JSON: {err}"))
 }
 
-fn select_release_from_list(
-    releases: Vec<GithubRelease>,
+fn select_release_from_manifest(
+    manifest: UpdateManifest,
+    channel: UpdateChannel,
+    current_version: &str,
+) -> UpdateCheckResult {
+    let mut candidates = Vec::new();
+    if let Some(stable) = manifest.stable {
+        candidates.push(stable);
+    }
+    if let Some(preview) = manifest.preview {
+        candidates.push(preview);
+    }
+    select_release_from_infos(candidates, channel, current_version)
+}
+
+fn github_web_candidates(path: &str) -> Vec<String> {
+    let primary = format!("https://github.com/{REPO_SLUG}/{path}");
+    download_url_candidates(&primary)
+}
+
+async fn check_via_github_web_fallback(
+    channel: UpdateChannel,
+    current_version: &str,
+) -> Result<UpdateCheckResult, String> {
+    // Fetch Atom feed from github.com or mirror.
+    let mut atom_xml: Option<String> = None;
+    let mut last_err = String::new();
+    for url in github_web_candidates("releases.atom") {
+        match fetch_text_with_timeout(&url, Duration::from_secs(15)).await {
+            Ok(xml) if xml.contains("<feed") => {
+                atom_xml = Some(xml);
+                break;
+            }
+            Ok(_) => {
+                last_err = "unexpected non-Atom response".to_string();
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+
+    let mut releases = atom_xml
+        .as_deref()
+        .map(parse_releases_atom)
+        .unwrap_or_default();
+
+    // For Stable channel, also verify the official latest tag via `releases/latest` 302 redirect.
+    if channel == UpdateChannel::Stable
+        && let Some(latest_tag) = resolve_latest_stable_tag().await
+    {
+        if let Some(existing) = releases.iter_mut().find(|r| r.tag_name == latest_tag) {
+            existing.prerelease = false;
+        } else {
+            releases.push(ReleaseInfo {
+                tag_name: latest_tag.clone(),
+                name: latest_tag.clone(),
+                prerelease: false,
+                published_at: String::new(),
+                html_url: format!("https://github.com/{REPO_SLUG}/releases/tag/{latest_tag}"),
+                body: String::new(),
+                assets: Vec::new(),
+            });
+        }
+    }
+
+    if releases.is_empty() && !last_err.is_empty() {
+        return Err(last_err);
+    }
+
+    let mut result = select_release_from_infos(releases, channel, current_version);
+    if let Some(ref mut latest) = result.latest
+        && latest.assets.is_empty()
+        && let Ok(assets) = fetch_expanded_assets(&latest.tag_name).await
+    {
+        latest.assets = assets;
+    }
+    Ok(result)
+}
+
+async fn resolve_latest_stable_tag() -> Option<String> {
+    for url in github_web_candidates("releases/latest") {
+        if let Ok(Ok((resolved_url, resp))) = tokio::time::timeout(
+            Duration::from_secs(12),
+            http_send_following_redirects(Method::HEAD, &url, &[]),
+        )
+        .await
+            && resp.status().is_success()
+            && let Some(tag) = extract_tag_from_release_url(resolved_url.as_str())
+        {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+async fn fetch_expanded_assets(tag: &str) -> Result<Vec<ReleaseAsset>, String> {
+    let path = format!("releases/expanded_assets/{tag}");
+    let mut last_err = "no expanded_assets mirror succeeded".to_string();
+    for url in github_web_candidates(&path) {
+        match fetch_text_with_timeout(&url, Duration::from_secs(15)).await {
+            Ok(html) => {
+                let assets = parse_expanded_assets_html(&html, REPO_SLUG, tag);
+                if !assets.is_empty() {
+                    return Ok(assets);
+                }
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_text_with_timeout(url: &str, timeout: Duration) -> Result<String, String> {
+    let (_, resp) = tokio::time::timeout(
+        timeout,
+        http_send_following_redirects(Method::GET, url, &[]),
+    )
+    .await
+    .map_err(|_| "request timed out".to_string())??;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| format!("failed to read body: {err}"))?
+        .to_bytes();
+
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    Some(block[start..end].trim())
+}
+
+fn parse_releases_atom(xml: &str) -> Vec<ReleaseInfo> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<entry>") {
+        let after_start = &rest[start + "<entry>".len()..];
+        let Some(end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..end];
+        rest = &after_start[end + "</entry>".len()..];
+
+        let href = entry.find("href=\"").and_then(|i| {
+            let s = &entry[i + 6..];
+            let e = s.find('"')?;
+            Some(&s[..e])
+        });
+        let Some(tag_name) = href.and_then(extract_tag_from_release_url) else {
+            continue;
+        };
+        let title = extract_xml_tag(entry, "title")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tag_name.as_str())
+            .to_string();
+        let updated = extract_xml_tag(entry, "updated")
+            .unwrap_or("")
+            .to_string();
+        let lower_tag = tag_name.to_ascii_lowercase();
+        let lower_title = title.to_ascii_lowercase();
+        let prerelease = lower_tag == "preview"
+            || lower_tag.contains("alpha")
+            || lower_tag.contains("beta")
+            || lower_tag.contains("rc")
+            || lower_title.contains("preview");
+
+        out.push(ReleaseInfo {
+            html_url: format!("https://github.com/{REPO_SLUG}/releases/tag/{tag_name}"),
+            tag_name,
+            name: title,
+            prerelease,
+            published_at: updated,
+            body: String::new(),
+            assets: Vec::new(),
+        });
+    }
+    out
+}
+
+fn parse_expanded_assets_html(html: &str, repo_slug: &str, tag: &str) -> Vec<ReleaseAsset> {
+    let prefix = format!("/{repo_slug}/releases/download/{tag}/");
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+
+    while let Some(idx) = rest.find(&prefix) {
+        let after = &rest[idx + prefix.len()..];
+        let Some(end) = after.find(['"', '\'', '?', '#', '<', ' ']) else {
+            break;
+        };
+        let filename = &after[..end];
+        rest = &after[end..];
+        if filename.is_empty() || !seen.insert(filename.to_string()) {
+            continue;
+        }
+        assets.push(ReleaseAsset {
+            name: filename.to_string(),
+            download_url: format!("https://github.com{prefix}{filename}"),
+            size: 0,
+        });
+    }
+
+    assets
+}
+
+fn select_release_from_infos(
+    releases: Vec<ReleaseInfo>,
     channel: UpdateChannel,
     current_version: &str,
 ) -> UpdateCheckResult {
@@ -429,33 +689,9 @@ fn select_release_from_list(
 
     let candidates: Vec<ReleaseInfo> = releases
         .into_iter()
-        .filter(|r| !r.draft)
         .filter(|r| match channel {
             UpdateChannel::Stable => !r.prerelease,
             UpdateChannel::Preview => true,
-        })
-        .map(|r| {
-            let display_name = r
-                .name
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| r.tag_name.clone());
-            ReleaseInfo {
-                tag_name: r.tag_name,
-                name: display_name,
-                prerelease: r.prerelease,
-                published_at: r.published_at.unwrap_or_default(),
-                html_url: r.html_url,
-                body: r.body.unwrap_or_default(),
-                assets: r
-                    .assets
-                    .into_iter()
-                    .map(|a| ReleaseAsset {
-                        name: a.name,
-                        download_url: a.browser_download_url,
-                        size: a.size,
-                    })
-                    .collect(),
-            }
         })
         .collect();
 
@@ -465,12 +701,9 @@ fn select_release_from_list(
             let vb = extract_release_version(b);
             va.cmp(&vb).then_with(|| a.published_at.cmp(&b.published_at))
         }),
-        UpdateChannel::Preview => {
-            // Prefer the most recently published release across both preview & stable.
-            candidates
-                .into_iter()
-                .max_by(|a, b| a.published_at.cmp(&b.published_at))
-        }
+        UpdateChannel::Preview => candidates
+            .into_iter()
+            .max_by(|a, b| a.published_at.cmp(&b.published_at)),
     };
 
     let update_available = match (&latest, channel) {
@@ -479,7 +712,6 @@ fn select_release_from_list(
         }
         (Some(rel), UpdateChannel::Preview) => {
             if rel.prerelease {
-                // Rolling preview builds (`0.1.0~preview.<sha>`) share the base Cargo version.
                 extract_release_version(rel).is_none_or(|v| v >= current_ver)
             } else {
                 extract_release_version(rel).is_some_and(|v| v > current_ver)
@@ -494,6 +726,19 @@ fn select_release_from_list(
         latest,
         update_available,
     }
+}
+
+/// Builds primary + mirror fallback URLs for a GitHub URL.
+pub fn download_url_candidates(primary_url: &str) -> Vec<String> {
+    let mut urls = vec![primary_url.to_string()];
+    if primary_url.starts_with("https://github.com/")
+        || primary_url.starts_with("https://raw.githubusercontent.com/")
+    {
+        for prefix in GITHUB_MIRROR_PREFIXES {
+            urls.push(format!("{prefix}{primary_url}"));
+        }
+    }
+    urls
 }
 
 fn parse_semver(raw: &str) -> Option<Version> {
@@ -650,13 +895,74 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 /// Downloads `asset` into `dest_dir` using up to `threads` concurrent HTTP Range
-/// workers when supported by the server, falling back to single-stream download otherwise.
+/// workers when supported by the server, automatically falling back to mirror
+/// domains if the primary GitHub URL fails.
 pub async fn download_asset_multithreaded<F>(
     asset: &ReleaseAsset,
     dest_dir: &Path,
     threads: usize,
     cancel_rx: watch::Receiver<bool>,
     on_progress: F,
+) -> Result<PathBuf, DownloadError>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
+    let candidates = download_url_candidates(&asset.download_url);
+    download_asset_from_candidates(asset, &candidates, dest_dir, threads, cancel_rx, on_progress)
+        .await
+}
+
+async fn download_asset_from_candidates<F>(
+    asset: &ReleaseAsset,
+    candidate_urls: &[String],
+    dest_dir: &Path,
+    threads: usize,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<PathBuf, DownloadError>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
+    let on_progress = Arc::new(on_progress);
+    let mut last_err = DownloadError::Failed("no download URLs available".to_string());
+
+    for (idx, url) in candidate_urls.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return Err(DownloadError::Cancelled);
+        }
+        match download_from_single_url(
+            &asset.name,
+            url,
+            asset.size,
+            dest_dir,
+            threads,
+            cancel_rx.clone(),
+            Arc::clone(&on_progress),
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(DownloadError::Failed(err)) => {
+                if idx + 1 < candidate_urls.len() {
+                    warn!(url = %url, error = %err, "download source failed, falling back to mirror");
+                }
+                last_err = DownloadError::Failed(err);
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn download_from_single_url<F>(
+    asset_name: &str,
+    download_url: &str,
+    expected_size: u64,
+    dest_dir: &Path,
+    threads: usize,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: Arc<F>,
 ) -> Result<PathBuf, DownloadError>
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
@@ -668,11 +974,11 @@ where
     fs::create_dir_all(dest_dir)
         .map_err(|err| DownloadError::Failed(format!("failed to create download dir: {err}")))?;
 
-    let filename = sanitize_filename(&asset.name);
+    let filename = sanitize_filename(asset_name);
     let final_path = dest_dir.join(&filename);
     let part_path = dest_dir.join(format!("{filename}.part"));
 
-    let probe = probe_download_target(&asset.download_url, asset.size)
+    let probe = probe_download_target(download_url, expected_size)
         .await
         .map_err(DownloadError::Failed)?;
 
@@ -689,7 +995,6 @@ where
 
     let active_threads = if use_multipart { requested_threads } else { 1 };
     let downloaded = Arc::new(AtomicU64::new(0));
-    let on_progress = Arc::new(on_progress);
 
     // Emit initial progress immediately so the UI shows active download state right away.
     on_progress(DownloadProgress {
@@ -987,18 +1292,17 @@ mod tests {
         name: &str,
         prerelease: bool,
         published_at: &str,
-    ) -> GithubRelease {
-        GithubRelease {
+    ) -> ReleaseInfo {
+        ReleaseInfo {
             tag_name: tag.to_string(),
-            name: Some(name.to_string()),
-            draft: false,
+            name: name.to_string(),
             prerelease,
-            published_at: Some(published_at.to_string()),
+            published_at: published_at.to_string(),
             html_url: format!("https://github.com/msojocs/proxifier-linux/releases/tag/{tag}"),
-            body: Some("Release notes".to_string()),
-            assets: vec![GithubAsset {
+            body: "Release notes".to_string(),
+            assets: vec![ReleaseAsset {
                 name: "proxifier-linux_0.2.0_amd64.deb".to_string(),
-                browser_download_url: "https://example.invalid/pkg.deb".to_string(),
+                download_url: "https://example.invalid/pkg.deb".to_string(),
                 size: 1024,
             }],
         }
@@ -1038,11 +1342,11 @@ mod tests {
             mock_release("v0.1.0", "v0.1.0", false, "2026-12-01T10:00:00Z"),
         ];
 
-        let res = select_release_from_list(releases, UpdateChannel::Stable, "0.1.0");
+        let res = select_release_from_infos(releases, UpdateChannel::Stable, "0.1.0");
         assert!(res.update_available);
         assert_eq!(res.latest.as_ref().unwrap().tag_name, "v0.2.0");
 
-        let up_to_date = select_release_from_list(
+        let up_to_date = select_release_from_infos(
             vec![mock_release("v0.1.0", "v0.1.0", false, "2026-12-01T10:00:00Z")],
             UpdateChannel::Stable,
             "0.1.0",
@@ -1062,10 +1366,141 @@ mod tests {
             mock_release("v0.1.0", "v0.1.0", false, "2026-12-01T10:00:00Z"),
         ];
 
-        let res = select_release_from_list(releases, UpdateChannel::Preview, "0.1.0");
+        let res = select_release_from_infos(releases, UpdateChannel::Preview, "0.1.0");
         assert!(res.update_available);
         assert!(res.latest.as_ref().unwrap().prerelease);
         assert_eq!(res.latest.as_ref().unwrap().tag_name, "preview");
+    }
+
+    #[test]
+    fn parses_atom_feed_and_expanded_assets_html() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/msojocs/proxifier-linux/releases/tag/preview"/>
+    <title>Preview (0.1.0~preview.93ba0ec)</title>
+    <updated>2026-12-11T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/msojocs/proxifier-linux/releases/tag/v0.2.0"/>
+    <title>v0.2.0</title>
+    <updated>2026-12-10T12:00:00Z</updated>
+  </entry>
+</feed>"#;
+        let parsed = parse_releases_atom(atom);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].tag_name, "preview");
+        assert!(parsed[0].prerelease);
+        assert_eq!(parsed[1].tag_name, "v0.2.0");
+        assert!(!parsed[1].prerelease);
+
+        let html = r#"
+<ul>
+  <li><a href="/msojocs/proxifier-linux/releases/download/v0.2.0/proxifier-linux_0.2.0_amd64.deb">deb</a></li>
+  <li><a href="/msojocs/proxifier-linux/releases/download/v0.2.0/proxifier-linux-0.2.0-x86_64.tar.gz">tar</a></li>
+</ul>"#;
+        let assets = parse_expanded_assets_html(html, REPO_SLUG, "v0.2.0");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "proxifier-linux_0.2.0_amd64.deb");
+        assert_eq!(
+            assets[0].download_url,
+            "https://github.com/msojocs/proxifier-linux/releases/download/v0.2.0/proxifier-linux_0.2.0_amd64.deb"
+        );
+    }
+
+    #[test]
+    fn generates_mirror_fallback_urls_for_github_links() {
+        let urls = download_url_candidates(
+            "https://github.com/msojocs/proxifier-linux/releases/download/v0.2.0/app.deb",
+        );
+        assert!(urls.len() > 1);
+        assert_eq!(
+            urls[0],
+            "https://github.com/msojocs/proxifier-linux/releases/download/v0.2.0/app.deb"
+        );
+        assert!(urls[1].ends_with("/https://github.com/msojocs/proxifier-linux/releases/download/v0.2.0/app.deb"));
+    }
+
+    async fn spawn_status_server(status_line: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/update-manifest.json")
+    }
+
+    #[tokio::test]
+    async fn manifest_check_falls_back_to_mirror_on_primary_failure() {
+        let broken_url = spawn_status_server("503 Service Unavailable", "down").await;
+        let manifest_json: &'static str = r#"{
+            "schema_version": 1,
+            "updated_at": "2026-12-11T12:00:00Z",
+            "stable": {
+                "tag_name": "v0.3.0",
+                "name": "v0.3.0",
+                "prerelease": false,
+                "published_at": "2026-12-11T12:00:00Z",
+                "html_url": "https://github.com/msojocs/proxifier-linux/releases/tag/v0.3.0",
+                "assets": [
+                    {
+                        "name": "proxifier-linux_0.3.0_amd64.deb",
+                        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/v0.3.0/proxifier-linux_0.3.0_amd64.deb",
+                        "size": 4096
+                    }
+                ]
+            },
+            "preview": null
+        }"#;
+        let mirror_url = spawn_status_server("200 OK", manifest_json).await;
+
+        let sources = [broken_url.as_str(), mirror_url.as_str()];
+        let res = check_for_updates_with_sources(&sources, UpdateChannel::Stable, "0.1.0")
+            .await
+            .expect("should succeed via mirror manifest");
+        assert!(res.update_available);
+        assert_eq!(res.latest.as_ref().unwrap().tag_name, "v0.3.0");
+    }
+
+    #[tokio::test]
+    async fn download_falls_back_to_mirror_when_primary_fails() {
+        let broken_url = spawn_status_server("503 Service Unavailable", "down").await;
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+        let mirror_url = spawn_mock_file_server(Arc::new(payload.clone()), true).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "proxifier-updater-dl-mirror-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let asset = ReleaseAsset {
+            name: "proxifier-mirror.bin".into(),
+            download_url: broken_url.clone(),
+            size: payload.len() as u64,
+        };
+        let candidates = vec![broken_url, mirror_url];
+        let (_tx, rx) = watch::channel(false);
+
+        let saved = download_asset_from_candidates(&asset, &candidates, &dir, 4, rx, |_| {})
+            .await
+            .expect("should download from mirror after primary fails");
+        assert_eq!(fs::read(&saved).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

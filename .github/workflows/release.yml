@@ -108,3 +108,83 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.deb
+
+      - name: Publish static update-manifest.json (rate-limit-free)
+        env:
+          IS_PREVIEW: ${{ steps.meta.outputs.is_preview }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          MANIFEST_DIR="$(mktemp -d)"
+          if git ls-remote --exit-code --heads origin update-manifest >/dev/null 2>&1; then
+            git fetch origin update-manifest --depth=1
+            git worktree add "${MANIFEST_DIR}" FETCH_HEAD
+          else
+            git worktree add --orphan -b update-manifest "${MANIFEST_DIR}"
+          fi
+
+          python3 - "${MANIFEST_DIR}/update-manifest.json" <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          import sys
+
+          manifest_path = sys.argv[1]
+          manifest = {"schema_version": 1, "updated_at": "", "stable": None, "preview": None}
+          if os.path.exists(manifest_path):
+              try:
+                  with open(manifest_path, "r", encoding="utf-8") as f:
+                      loaded = json.load(f)
+                  if isinstance(loaded, dict):
+                      manifest.update(loaded)
+              except Exception:
+                  pass
+
+          is_preview = os.environ["IS_PREVIEW"] == "true"
+          tag = os.environ["RELEASE_TAG"]
+          name = os.environ["RELEASE_NAME"]
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"]
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          assets = []
+          for pattern in ("dist/*.deb", "dist/*.tar.gz", "dist/*.rpm"):
+              for path in sorted(glob.glob(pattern)):
+                  fname = os.path.basename(path)
+                  assets.append({
+                      "name": fname,
+                      "download_url": f"https://github.com/{repo}/releases/download/{tag}/{fname}",
+                      "size": os.path.getsize(path),
+                  })
+
+          entry = {
+              "tag_name": tag,
+              "name": name,
+              "prerelease": is_preview,
+              "published_at": now,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "body": f"Automated preview build from main ({sha[:7]})." if is_preview else "",
+              "assets": assets,
+          }
+
+          manifest["schema_version"] = 1
+          manifest["updated_at"] = now
+          manifest["preview" if is_preview else "stable"] = entry
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+
+          git -C "${MANIFEST_DIR}" config user.name "github-actions[bot]"
+          git -C "${MANIFEST_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "${MANIFEST_DIR}" add update-manifest.json
+          if ! git -C "${MANIFEST_DIR}" diff --cached --quiet; then
+            git -C "${MANIFEST_DIR}" commit -m "chore(release): update manifest for ${RELEASE_NAME}"
+            git -C "${MANIFEST_DIR}" push origin HEAD:refs/heads/update-manifest
+          fi
+          git worktree remove --force "${MANIFEST_DIR}"
