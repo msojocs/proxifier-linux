@@ -128,6 +128,22 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                     let pid = p.id.clone();
                                     let pid_test = pid.clone();
                                     let pid_del = pid.clone();
+                                    let endpoint = format!("{}:{}", p.address, p.port);
+                                    let proto_name = p.protocol.display_name();
+                                    let mut meta_parts = Vec::new();
+                                    if let Some(ref lbl) = p.label
+                                        && !lbl.trim().is_empty()
+                                    {
+                                        meta_parts.push(lbl.trim().to_string());
+                                    }
+                                    if let Some(ref auth) = p.auth {
+                                        if auth.username.trim().is_empty() {
+                                            meta_parts.push("auth".to_string());
+                                        } else {
+                                            meta_parts.push(format!("auth: {}", auth.username));
+                                        }
+                                    }
+                                    let meta = meta_parts.join(" | ");
                                     let health_tag = match app.state.is_proxy_healthy(&pid) {
                                         Some(true) => Tag::color(ColorName::Green)
                                             .xsmall()
@@ -158,31 +174,24 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                         .gap_2()
                                                         .items_center()
                                                         .child(
+                                                            Tag::color(ColorName::Blue)
+                                                                .xsmall()
+                                                                .child(proto_name),
+                                                        )
+                                                        .child(
                                                             div()
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .child(pid.clone()),
-                                                        )
-                                                        .child(
-                                                            Tag::color(ColorName::Blue)
-                                                                .xsmall()
-                                                                .child(format!("{:?}", p.protocol)),
+                                                                .child(endpoint),
                                                         )
                                                         .child(health_tag),
                                                 )
-                                                .child(
+                                                .children((!meta.is_empty()).then(|| {
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
-                                                        .child({
-                                                            let mut meta =
-                                                                format!("{}:{}", p.address, p.port);
-                                                            if p.auth.is_some() {
-                                                                meta.push_str(" | auth");
-                                                            }
-                                                            meta
-                                                        }),
-                                                ),
+                                                        .child(meta)
+                                                })),
                                         )
                                         .child(
                                             h_flex()
@@ -232,13 +241,15 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                                     .xsmall()
                                                     .danger()
                                                     .label(lang.t("删", "Del"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.save_profile_mutation(|prof| {
-                                                            prof.proxies
-                                                                .retain(|x| x.id != pid_del);
-                                                        });
-                                                        cx.notify();
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.request_delete_proxy(
+                                                                pid_del.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                                 ),
                                         )
                                 })),
@@ -396,10 +407,12 @@ pub fn render(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) -> impl In
                                         .child(h_flex().gap_1().flex_wrap().children(
                                             chain.members.into_iter().enumerate().map(
                                                 |(m_idx, m)| {
+                                                    let proxy_label =
+                                                        app.proxy_display_label(&m.proxy_id);
                                                     let label = if m.enabled {
-                                                        format!("{} (w={})", m.proxy_id, m.weight)
+                                                        format!("{proxy_label} (w={})", m.weight)
                                                     } else {
-                                                        format!("{} [OFF]", m.proxy_id)
+                                                        format!("{proxy_label} [OFF]")
                                                     };
                                                     Button::new(SharedString::from(format!(
                                                         "chain-{c_idx}-m-{m_idx}"

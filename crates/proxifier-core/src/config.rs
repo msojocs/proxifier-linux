@@ -262,6 +262,18 @@ pub enum ProxyProtocol {
     HttpConnect,
 }
 
+impl ProxyProtocol {
+    /// Human-readable protocol label used in UI and logs.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Socks5 => "SOCKS5",
+            Self::Socks4 => "SOCKS4",
+            Self::Socks4a => "SOCKS4A",
+            Self::HttpConnect => "HTTPS",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyAuthConfig {
     pub username: String,
@@ -294,6 +306,21 @@ impl ProxyServerConfig {
             .parse()
             .ok()
             .map(|ip| SocketAddr::new(ip, self.port))
+    }
+
+    /// Formats this proxy as `"{PROTOCOL} {address}:{port}"`, e.g. `"SOCKS5 127.0.0.1:7890"`.
+    pub fn display_label(&self) -> String {
+        format!(
+            "{} {}:{}",
+            self.protocol.display_name(),
+            self.address,
+            self.port
+        )
+    }
+
+    /// Formats this proxy as a rule action label: `"Proxy: {PROTOCOL} {address}:{port}"`.
+    pub fn action_label(&self) -> String {
+        format!("Proxy: {}", self.display_label())
     }
 }
 
@@ -685,5 +712,32 @@ action = { type = "chain", chain_id = "no-such-chain" }
 "#;
         let err2 = ProfileConfig::from_toml_str(raw2).unwrap_err();
         assert!(err2.to_string().contains("unknown chain_id 'no-such-chain'"));
+    }
+
+    #[test]
+    fn formats_proxy_display_and_action_labels() {
+        let socks5 = ProxyServerConfig {
+            id: "proxy-1".into(),
+            protocol: ProxyProtocol::Socks5,
+            address: "127.0.0.1".into(),
+            port: 7890,
+            auth: None,
+            label: None,
+            interface: None,
+        };
+        assert_eq!(socks5.display_label(), "SOCKS5 127.0.0.1:7890");
+        assert_eq!(socks5.action_label(), "Proxy: SOCKS5 127.0.0.1:7890");
+
+        let https = ProxyServerConfig {
+            id: "proxy-2".into(),
+            protocol: ProxyProtocol::HttpConnect,
+            address: "10.0.0.2".into(),
+            port: 8080,
+            auth: None,
+            label: None,
+            interface: None,
+        };
+        assert_eq!(https.display_label(), "HTTPS 10.0.0.2:8080");
+        assert_eq!(https.action_label(), "Proxy: HTTPS 10.0.0.2:8080");
     }
 }

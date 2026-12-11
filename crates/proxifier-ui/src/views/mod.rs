@@ -195,13 +195,16 @@ pub struct ProxifierApp {
     pub show_app_picker: bool,
 
     // Proxy editor inputs
-    pub new_proxy_id: Entity<InputState>,
     pub new_proxy_addr: Entity<InputState>,
     pub new_proxy_port: Entity<InputState>,
     pub new_proxy_auth_enabled: bool,
     pub new_proxy_username: Entity<InputState>,
     pub new_proxy_password: Entity<InputState>,
     pub new_proxy_proto_select: Entity<SelectState<SearchableVec<SharedString>>>,
+
+    // Delete proxy confirmation modal state
+    pub delete_proxy_mode: crate::state::DeleteProxyMode,
+    pub delete_proxy_action_select: Entity<SelectState<SearchableVec<SharedString>>>,
 
     // Proxy chain editor inputs
     pub new_chain_id: Entity<InputState>,
@@ -323,7 +326,6 @@ impl ProxifierApp {
             InputState::new(window, cx).placeholder("Path to Proxifier .ppx XML file...")
         });
 
-        let new_proxy_id = cx.new(|cx| InputState::new(window, cx).placeholder("Proxy ID"));
         let new_proxy_addr =
             cx.new(|cx| InputState::new(window, cx).placeholder("Address (127.0.0.1)"));
         let new_proxy_port = cx.new(|cx| InputState::new(window, cx).placeholder("Port (1080)"));
@@ -336,10 +338,18 @@ impl ProxifierApp {
         });
         let new_proxy_proto_select = cx.new(|cx| {
             let items: SearchableVec<SharedString> = vec![
-                SharedString::from("Socks5"),
-                SharedString::from("HttpConnect"),
-                SharedString::from("Socks4a"),
-                SharedString::from("Socks4"),
+                SharedString::from("SOCKS5"),
+                SharedString::from("HTTPS"),
+                SharedString::from("SOCKS4A"),
+                SharedString::from("SOCKS4"),
+            ]
+            .into();
+            SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let delete_proxy_action_select = cx.new(|cx| {
+            let items: SearchableVec<SharedString> = vec![
+                SharedString::from("Direct"),
+                SharedString::from("Block"),
             ]
             .into();
             SelectState::new(items, Some(IndexPath::default().row(0)), window, cx)
@@ -495,13 +505,14 @@ impl ProxifierApp {
             ppx_import_path,
             running_apps_picker: Vec::new(),
             show_app_picker: false,
-            new_proxy_id,
             new_proxy_addr,
             new_proxy_port,
             new_proxy_auth_enabled: false,
             new_proxy_username,
             new_proxy_password,
             new_proxy_proto_select,
+            delete_proxy_mode: crate::state::DeleteProxyMode::RemoveRules,
+            delete_proxy_action_select,
             new_chain_id,
             new_chain_recheck_secs,
             new_chain_timeout_secs,
@@ -811,7 +822,9 @@ impl ProxifierApp {
         let label = match &action {
             RuleAction::Block => format!("Block {app_name}"),
             RuleAction::Direct => format!("Direct {app_name}"),
-            RuleAction::Proxy { proxy_id } => format!("{app_name} via {proxy_id}"),
+            RuleAction::Proxy { proxy_id } => {
+                format!("{app_name} via {}", self.proxy_display_label(proxy_id))
+            }
             RuleAction::Chain { chain_id } => format!("{app_name} via {chain_id}"),
         };
         self.save_profile_mutation(|profile| {
@@ -961,8 +974,6 @@ impl ProxifierApp {
                 .and_then(|p| p.proxies.get(idx))
                 .cloned()
         {
-            self.new_proxy_id
-                .update(cx, |s, cx| s.set_value(proxy.id, window, cx));
             self.new_proxy_addr
                 .update(cx, |s, cx| s.set_value(proxy.address, window, cx));
             self.new_proxy_port
@@ -986,8 +997,6 @@ impl ProxifierApp {
                 s.set_selected_index(Some(IndexPath::default().row(proto_idx)), window, cx);
             });
         } else {
-            self.new_proxy_id
-                .update(cx, |s, cx| s.set_value("", window, cx));
             self.new_proxy_addr
                 .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
             self.new_proxy_port
@@ -1086,15 +1095,49 @@ impl ProxifierApp {
         cx.notify();
     }
 
+    pub fn proxy_display_label(&self, proxy_id: &str) -> String {
+        self.state
+            .profile
+            .as_ref()
+            .and_then(|p| p.find_proxy(proxy_id))
+            .map(|proxy| proxy.display_label())
+            .unwrap_or_else(|| proxy_id.to_string())
+    }
+
+    pub fn format_action_label(&self, action: &RuleAction) -> String {
+        match action {
+            RuleAction::Direct => "Direct".into(),
+            RuleAction::Block => "Block".into(),
+            RuleAction::Proxy { proxy_id } => self
+                .state
+                .profile
+                .as_ref()
+                .and_then(|p| p.find_proxy(proxy_id))
+                .map(|proxy| proxy.action_label())
+                .unwrap_or_else(|| format!("Proxy: {proxy_id}")),
+            RuleAction::Chain { chain_id } => format!("Chain: {chain_id}"),
+        }
+    }
+
     pub fn available_rule_actions(&self) -> Vec<(String, RuleAction)> {
+        self.available_rule_actions_excluding(None)
+    }
+
+    pub fn available_rule_actions_excluding(
+        &self,
+        exclude_proxy_id: Option<&str>,
+    ) -> Vec<(String, RuleAction)> {
         let mut out = vec![
             ("Direct".to_string(), RuleAction::Direct),
             ("Block".to_string(), RuleAction::Block),
         ];
         if let Some(ref p) = self.state.profile {
             for proxy in &p.proxies {
+                if exclude_proxy_id == Some(proxy.id.as_str()) {
+                    continue;
+                }
                 out.push((
-                    format!("Proxy: {}", proxy.id),
+                    proxy.action_label(),
                     RuleAction::Proxy {
                         proxy_id: proxy.id.clone(),
                     },
@@ -1110,6 +1153,75 @@ impl ProxifierApp {
             }
         }
         out
+    }
+
+    pub fn request_delete_proxy(
+        &mut self,
+        proxy_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prof) = self.state.profile.as_ref() else {
+            return;
+        };
+
+        // 3a. Check if the proxy is used by any proxy chain.
+        let referencing_chains: Vec<String> = prof
+            .chains
+            .iter()
+            .filter(|c| c.members.iter().any(|m| m.proxy_id == proxy_id))
+            .map(|c| c.id.clone())
+            .collect();
+        if !referencing_chains.is_empty() {
+            let chains_str = referencing_chains.join(", ");
+            let msg = match self.lang {
+                Lang::Zh => format!(
+                    "该代理正被代理链（{chains_str}）使用，请先移除代理链中的使用"
+                ),
+                Lang::En => format!(
+                    "This proxy is used by chain(s) ({chains_str}); remove it from the chain(s) first"
+                ),
+            };
+            self.state.push_notification(NotificationKind::Error, msg);
+            cx.notify();
+            return;
+        }
+
+        // 3b. Check if the proxy is used by any rule (or default catch-all rule).
+        let used_by_regular_rule = prof.rules.iter().any(|r| {
+            matches!(&r.action, RuleAction::Proxy { proxy_id: pid } if pid == &proxy_id)
+        });
+        let used_by_default = matches!(
+            &prof.default_action,
+            RuleAction::Proxy { proxy_id: pid } if pid == &proxy_id
+        );
+
+        if used_by_regular_rule || used_by_default {
+            let replacement_actions = self.available_rule_actions_excluding(Some(&proxy_id));
+            let items: SearchableVec<SharedString> = replacement_actions
+                .into_iter()
+                .map(|(label, _)| SharedString::from(label))
+                .collect::<Vec<_>>()
+                .into();
+            self.delete_proxy_action_select.update(cx, |state, cx| {
+                state.set_items(items, window, cx);
+                state.set_selected_index(Some(IndexPath::default().row(0)), window, cx);
+            });
+            self.delete_proxy_mode = if used_by_regular_rule {
+                crate::state::DeleteProxyMode::RemoveRules
+            } else {
+                crate::state::DeleteProxyMode::ReassignAction
+            };
+            self.active_modal = Some(ActiveModal::DeleteProxyConfirm { proxy_id });
+            cx.notify();
+            return;
+        }
+
+        // Not referenced anywhere — delete immediately.
+        self.save_profile_mutation(|p| {
+            p.proxies.retain(|x| x.id != proxy_id);
+        });
+        cx.notify();
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -27,6 +27,12 @@ pub enum NavTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteProxyMode {
+    RemoveRules,
+    ReassignAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     /// Add a new rule (`None`) or edit an existing rule at `Some(index)`.
@@ -41,6 +47,8 @@ pub enum ActiveModal {
     ChainEditor(Option<usize>),
     /// Proxy Checker diagnostics modal.
     ProxyChecker,
+    /// Confirm deleting a proxy that is currently referenced by rules.
+    DeleteProxyConfirm { proxy_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

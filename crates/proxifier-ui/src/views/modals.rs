@@ -19,7 +19,7 @@ use proxifier_core::config::{
 use proxifier_core::ppx::import_ppx_file;
 
 use crate::ipc_bridge::UiCommand;
-use crate::state::{scan_running_apps, ActiveModal, NotificationKind};
+use crate::state::{scan_running_apps, ActiveModal, DeleteProxyMode, NotificationKind};
 use crate::views::{parse_nic_selection, ProxifierApp};
 
 fn split_semicolon(raw: &str) -> Vec<String> {
@@ -30,12 +30,14 @@ fn split_semicolon(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn format_action(action: &RuleAction) -> String {
-    match action {
-        RuleAction::Direct => "Direct".into(),
-        RuleAction::Block => "Block".into(),
-        RuleAction::Proxy { proxy_id } => format!("Proxy: {proxy_id}"),
-        RuleAction::Chain { chain_id } => format!("Chain: {chain_id}"),
+fn generate_unique_proxy_id(proxies: &[ProxyServerConfig]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("proxy-{n}");
+        if !proxies.iter().any(|p| p.id == candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -90,6 +92,11 @@ pub fn render_overlay(app: &mut ProxifierApp, cx: &mut Context<ProxifierApp>) ->
                 .to_string(),
             680.0,
             render_proxy_checker_body(app, cx).into_any_element(),
+        ),
+        ActiveModal::DeleteProxyConfirm { proxy_id } => (
+            lang.t("删除代理服务器", "Delete Proxy Server").to_string(),
+            560.0,
+            render_delete_proxy_confirm_body(app, proxy_id, cx).into_any_element(),
         ),
     };
 
@@ -587,7 +594,7 @@ fn render_rule_simulator_body(
                         .child(
                             Tag::color(ColorName::Green)
                                 .small()
-                                .child(format_action(&sim.action)),
+                                .child(app.format_action_label(&sim.action)),
                         ),
                 )
         }))
@@ -767,19 +774,6 @@ fn render_proxy_editor_body(
                         .w(px(120.0))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(lang.t("代理 ID:", "Proxy ID:")),
-                )
-                .child(div().flex_1().child(Input::new(&app.new_proxy_id).small())),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(120.0))
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
                         .child(lang.t("代理协议:", "Protocol:")),
                 )
                 .child(
@@ -890,7 +884,6 @@ fn render_proxy_editor_body(
                             lang.t("添加代理", "Add Proxy")
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = this.new_proxy_id.read(cx).value().trim().to_string();
                             let addr = this.new_proxy_addr.read(cx).value().trim().to_string();
                             let port: u16 = this
                                 .new_proxy_port
@@ -898,7 +891,7 @@ fn render_proxy_editor_body(
                                 .value()
                                 .trim()
                                 .parse()
-                                .unwrap_or(1080);
+                                .unwrap_or(0);
                             let username = this
                                 .new_proxy_username
                                 .read(cx)
@@ -906,12 +899,12 @@ fn render_proxy_editor_body(
                                 .trim()
                                 .to_string();
                             let password = this.new_proxy_password.read(cx).value().to_string();
-                            if id.is_empty() || addr.is_empty() || port == 0 {
+                            if addr.is_empty() || port == 0 {
                                 this.state.push_notification(
                                     NotificationKind::Error,
                                     this.lang.t(
-                                        "请填写有效的代理 ID、地址和端口",
-                                        "Proxy ID, address, and valid port are required",
+                                        "请填写有效的代理地址和端口",
+                                        "Valid proxy address and port are required",
                                     ),
                                 );
                                 cx.notify();
@@ -941,26 +934,56 @@ fn render_proxy_editor_body(
                                 .selected_value()
                                 .map(|v| v.as_ref())
                             {
-                                Some("HttpConnect") => ProxyProtocol::HttpConnect,
-                                Some("Socks4a") => ProxyProtocol::Socks4a,
-                                Some("Socks4") => ProxyProtocol::Socks4,
+                                Some("HTTPS" | "HttpConnect") => ProxyProtocol::HttpConnect,
+                                Some("SOCKS4A" | "Socks4a") => ProxyProtocol::Socks4a,
+                                Some("SOCKS4" | "Socks4") => ProxyProtocol::Socks4,
                                 _ => ProxyProtocol::Socks5,
                             };
-                            let cfg = ProxyServerConfig {
-                                id,
-                                protocol,
-                                address: addr,
-                                port,
-                                auth,
-                                label: None,
-                                interface: None,
-                            };
+                            let duplicate = this.state.profile.as_ref().is_some_and(|p| {
+                                p.proxies.iter().enumerate().any(|(i, existing)| {
+                                    Some(i) != edit_idx
+                                        && existing.protocol == protocol
+                                        && existing.address == addr
+                                        && existing.port == port
+                                })
+                            });
+                            if duplicate {
+                                this.state.push_notification(
+                                    NotificationKind::Error,
+                                    this.lang.t(
+                                        "相同协议、地址和端口的代理已存在",
+                                        "A proxy with the same protocol, address, and port already exists",
+                                    ),
+                                );
+                                cx.notify();
+                                return;
+                            }
                             this.save_profile_mutation(|p| {
                                 if let Some(idx) = edit_idx
                                     && idx < p.proxies.len()
                                 {
+                                    let existing = &p.proxies[idx];
+                                    let cfg = ProxyServerConfig {
+                                        id: existing.id.clone(),
+                                        protocol,
+                                        address: addr,
+                                        port,
+                                        auth,
+                                        label: existing.label.clone(),
+                                        interface: existing.interface.clone(),
+                                    };
                                     p.proxies[idx] = cfg;
                                 } else {
+                                    let id = generate_unique_proxy_id(&p.proxies);
+                                    let cfg = ProxyServerConfig {
+                                        id,
+                                        protocol,
+                                        address: addr,
+                                        port,
+                                        auth,
+                                        label: None,
+                                        interface: None,
+                                    };
                                     p.proxies.push(cfg);
                                 }
                             });
@@ -978,11 +1001,16 @@ fn render_chain_editor_body(
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
     let lang = app.lang;
-    let available_proxies: Vec<String> = app
+    let available_proxies: Vec<(String, String)> = app
         .state
         .profile
         .as_ref()
-        .map(|p| p.proxies.iter().map(|x| x.id.clone()).collect())
+        .map(|p| {
+            p.proxies
+                .iter()
+                .map(|x| (x.id.clone(), x.display_label()))
+                .collect()
+        })
         .unwrap_or_default();
     let members = app.new_chain_members.clone();
     let member_count = members.len();
@@ -1102,7 +1130,7 @@ fn render_chain_editor_body(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(m.proxy_id.clone()),
+                                        .child(app.proxy_display_label(&m.proxy_id)),
                                 ),
                         )
                         .child(
@@ -1239,22 +1267,29 @@ fn render_chain_editor_body(
                     h_flex()
                         .gap_1()
                         .flex_wrap()
-                        .children(available_proxies.into_iter().enumerate().map(|(i, pid)| {
-                            let pid_add = pid.clone();
-                            Button::new(SharedString::from(format!("chain-add-proxy-{i}-{pid}")))
-                                .cursor_pointer()
-                                .xsmall()
-                                .outline()
-                                .label(format!("+ {pid}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.new_chain_members.push(ProxyChainMember {
-                                        proxy_id: pid_add.clone(),
-                                        enabled: true,
-                                        weight: 1,
-                                    });
-                                    cx.notify();
-                                }))
-                        }))
+                        .children(
+                            available_proxies
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (pid, label))| {
+                                    let pid_add = pid.clone();
+                                    Button::new(SharedString::from(format!(
+                                        "chain-add-proxy-{i}-{pid}"
+                                    )))
+                                    .cursor_pointer()
+                                    .xsmall()
+                                    .outline()
+                                    .label(format!("+ {label}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.new_chain_members.push(ProxyChainMember {
+                                            proxy_id: pid_add.clone(),
+                                            enabled: true,
+                                            weight: 1,
+                                        });
+                                        cx.notify();
+                                    }))
+                                }),
+                        )
                         .into_any_element()
                 }),
         )
@@ -1483,7 +1518,14 @@ fn render_proxy_checker_body(
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("{} ({})", r.proxy_id, r.endpoint)),
+                                        .child(
+                                            app.state
+                                                .profile
+                                                .as_ref()
+                                                .and_then(|p| p.find_proxy(&r.proxy_id))
+                                                .map(|p| p.display_label())
+                                                .unwrap_or_else(|| r.endpoint.clone()),
+                                        ),
                                 )
                                 .child(div().text_color(theme.muted_foreground).child(format!(
                                     "total={}ms tcp={:?}ms hs={:?}ms remote_dns={}",
@@ -1502,4 +1544,350 @@ fn render_proxy_checker_body(
                 }))
                 .into_any_element()
         })
+}
+
+fn render_delete_proxy_confirm_body(
+    app: &mut ProxifierApp,
+    proxy_id: String,
+    cx: &mut Context<ProxifierApp>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let lang = app.lang;
+    let proxy_label = app.proxy_display_label(&proxy_id);
+
+    let (affected_rules, used_by_default) = app
+        .state
+        .profile
+        .as_ref()
+        .map(|prof| {
+            let rules: Vec<(usize, String)> = prof
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    matches!(&r.action, RuleAction::Proxy { proxy_id: pid } if pid == &proxy_id)
+                })
+                .map(|(idx, r)| {
+                    let name = if r.name.trim().is_empty() {
+                        lang.t("未命名规则", "Unnamed Rule").to_string()
+                    } else {
+                        r.name.clone()
+                    };
+                    (idx + 1, name)
+                })
+                .collect();
+            let def = matches!(
+                &prof.default_action,
+                RuleAction::Proxy { proxy_id: pid } if pid == &proxy_id
+            );
+            (rules, def)
+        })
+        .unwrap_or_default();
+
+    let has_regular_rules = !affected_rules.is_empty();
+    let total_affected = affected_rules.len() + usize::from(used_by_default);
+    let mode = if !has_regular_rules {
+        DeleteProxyMode::ReassignAction
+    } else {
+        app.delete_proxy_mode
+    };
+    let pid_confirm = proxy_id.clone();
+
+    let header_desc = match lang {
+        crate::i18n::Lang::Zh => {
+            format!("代理 {proxy_label} 正被以下 {total_affected} 条规则使用，请选择处理方式：")
+        }
+        crate::i18n::Lang::En => {
+            format!("Proxy {proxy_label} is used by {total_affected} rule(s). Choose how to proceed:")
+        }
+    };
+
+    let remove_desc = if !has_regular_rules {
+        lang.t(
+            "默认规则不可移除，请在下方为规则选择新的动作",
+            "The Default rule cannot be removed; choose a new action below",
+        )
+    } else if used_by_default {
+        lang.t(
+            "移除上述普通规则，并将默认规则动作重置为 Direct",
+            "Remove listed rules and reset Default rule action to Direct",
+        )
+    } else {
+        lang.t(
+            "删除代理的同时移除上述引用该代理的规则",
+            "Delete the proxy and remove all listed rules referencing it",
+        )
+    };
+
+    let radio_dot = |selected: bool| {
+        div()
+            .size(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .border_1()
+            .border_color(if selected {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |el| {
+                el.child(div().size(px(8.0)).rounded_full().bg(theme.primary))
+            })
+    };
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(header_desc),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .max_h(px(150.0))
+                .overflow_y_scrollbar()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.45))
+                .children(affected_rules.into_iter().map(|(num, name)| {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("#{num}")),
+                        )
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                }))
+                .when(used_by_default, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .child(div().text_color(theme.muted_foreground).child("*"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(lang.t("默认规则 (兜底)", "Default (Catch-All)")),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .items_start()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if mode == DeleteProxyMode::RemoveRules {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .bg(if mode == DeleteProxyMode::RemoveRules {
+                            theme.primary.opacity(0.08)
+                        } else {
+                            theme.background
+                        })
+                        .when(has_regular_rules, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.delete_proxy_mode = DeleteProxyMode::RemoveRules;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .when(!has_regular_rules, |el| el.opacity(0.5))
+                        .child(div().pt(px(2.0)).child(radio_dot(mode == DeleteProxyMode::RemoveRules)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(lang.t("移除对应规则", "Remove affected rules")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(remove_desc),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if mode == DeleteProxyMode::ReassignAction {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .bg(if mode == DeleteProxyMode::ReassignAction {
+                            theme.primary.opacity(0.08)
+                        } else {
+                            theme.background
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.delete_proxy_mode = DeleteProxyMode::ReassignAction;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .child(radio_dot(mode == DeleteProxyMode::ReassignAction)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(lang.t(
+                                                    "为规则选择新的动作",
+                                                    "Choose a new action for these rules",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(lang.t(
+                                                    "将上述规则的动作统一替换为下方选中的动作，然后删除该代理",
+                                                    "Reassign all listed rules to the selected action below, then delete the proxy",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.0))
+                                .child(
+                                    Select::new(&app.delete_proxy_action_select)
+                                        .small()
+                                        .w_full(),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("modal-del-proxy-cancel")
+                        .cursor_pointer()
+                        .small()
+                        .outline()
+                        .label(lang.t("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_modal = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("modal-del-proxy-confirm")
+                        .cursor_pointer()
+                        .small()
+                        .danger()
+                        .label(lang.t("确认删除", "Confirm Delete"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let effective_mode = if !has_regular_rules {
+                                DeleteProxyMode::ReassignAction
+                            } else {
+                                this.delete_proxy_mode
+                            };
+                            let replacement_action = if effective_mode
+                                == DeleteProxyMode::ReassignAction
+                            {
+                                let selected_label = this
+                                    .delete_proxy_action_select
+                                    .read(cx)
+                                    .selected_value()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "Direct".to_string());
+                                this.available_rule_actions_excluding(Some(&pid_confirm))
+                                    .into_iter()
+                                    .find(|(label, _)| label == &selected_label)
+                                    .map(|(_, action)| action)
+                                    .unwrap_or(RuleAction::Direct)
+                            } else {
+                                RuleAction::Direct
+                            };
+
+                            this.save_profile_mutation(|p| {
+                                match effective_mode {
+                                    DeleteProxyMode::RemoveRules => {
+                                        p.rules.retain(|r| {
+                                            !matches!(
+                                                &r.action,
+                                                RuleAction::Proxy { proxy_id } if proxy_id == &pid_confirm
+                                            )
+                                        });
+                                        if matches!(
+                                            &p.default_action,
+                                            RuleAction::Proxy { proxy_id } if proxy_id == &pid_confirm
+                                        ) {
+                                            p.default_action = RuleAction::Direct;
+                                        }
+                                    }
+                                    DeleteProxyMode::ReassignAction => {
+                                        for rule in &mut p.rules {
+                                            if matches!(
+                                                &rule.action,
+                                                RuleAction::Proxy { proxy_id } if proxy_id == &pid_confirm
+                                            ) {
+                                                rule.action = replacement_action.clone();
+                                            }
+                                        }
+                                        if matches!(
+                                            &p.default_action,
+                                            RuleAction::Proxy { proxy_id } if proxy_id == &pid_confirm
+                                        ) {
+                                            p.default_action = replacement_action.clone();
+                                        }
+                                    }
+                                }
+                                p.proxies.retain(|x| x.id != pid_confirm);
+                            });
+                            this.active_modal = None;
+                            cx.notify();
+                        })),
+                ),
+        )
 }
