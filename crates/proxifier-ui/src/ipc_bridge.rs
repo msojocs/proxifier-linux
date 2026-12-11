@@ -15,6 +15,10 @@ use proxifier_ipc::{
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 use crate::state::DaemonUpdateInfo;
+use crate::updater::{
+    default_download_dir, download_asset_multithreaded, DownloadError, DownloadProgress,
+    ReleaseAsset, UpdateChannel, UpdateCheckResult,
+};
 
 /// Capacity of the bounded bridge→UI update channel. State updates block the
 /// bridge thread when the UI falls behind (they must never be lost); batched
@@ -70,6 +74,14 @@ pub enum UiCommand {
     },
     KillConnection(u64),
     RefreshDnsCache,
+    CheckAppUpdate {
+        channel: UpdateChannel,
+    },
+    DownloadAppUpdate {
+        asset: ReleaseAsset,
+        threads: usize,
+    },
+    CancelAppUpdateDownload,
     Shutdown(std_mpsc::SyncSender<()>),
 }
 
@@ -105,6 +117,10 @@ pub enum BridgeUpdate {
     FakeIpEntries(Vec<FakeIpEntry>),
     DaemonUpdateAvailable(Option<DaemonUpdateInfo>),
     DaemonUpdateFinished,
+    AppUpdateCheckFinished(Result<UpdateCheckResult, String>),
+    AppUpdateDownloadProgress(DownloadProgress),
+    AppUpdateDownloadFinished(Result<PathBuf, String>),
+    AppUpdateDownloadCancelled,
 }
 
 /// Handle held by the GPUI root view and system tray to talk to `proxifierd`.
@@ -170,6 +186,8 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                 });
 
                 // Command execution loop.
+                let mut active_download_cancel: Option<watch::Sender<bool>> = None;
+
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         UiCommand::SwitchSocket(new_path) => {
@@ -207,7 +225,61 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                                 update_daemon(current_sock, sock_tx_clone, child_slot, tx).await;
                             });
                         }
+                        UiCommand::CheckAppUpdate { channel } => {
+                            let tx = upd_tx.clone();
+                            tokio::spawn(async move {
+                                let res = crate::updater::check_for_updates(channel).await;
+                                let _ = tx.send(BridgeUpdate::AppUpdateCheckFinished(res));
+                            });
+                        }
+                        UiCommand::DownloadAppUpdate { asset, threads } => {
+                            if let Some(prev_cancel) = active_download_cancel.take() {
+                                let _ = prev_cancel.send(true);
+                            }
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            active_download_cancel = Some(cancel_tx);
+                            let tx = upd_tx.clone();
+                            let tx_progress = upd_tx.clone();
+                            tokio::spawn(async move {
+                                let dest_dir = default_download_dir();
+                                let res = download_asset_multithreaded(
+                                    &asset,
+                                    &dest_dir,
+                                    threads,
+                                    cancel_rx,
+                                    move |progress| {
+                                        let _ = tx_progress.try_send(
+                                            BridgeUpdate::AppUpdateDownloadProgress(progress),
+                                        );
+                                    },
+                                )
+                                .await;
+                                match res {
+                                    Ok(path) => {
+                                        let _ = tx.send(BridgeUpdate::AppUpdateDownloadFinished(Ok(
+                                            path,
+                                        )));
+                                    }
+                                    Err(DownloadError::Cancelled) => {
+                                        let _ = tx.send(BridgeUpdate::AppUpdateDownloadCancelled);
+                                    }
+                                    Err(DownloadError::Failed(err)) => {
+                                        let _ = tx.send(BridgeUpdate::AppUpdateDownloadFinished(
+                                            Err(err),
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::CancelAppUpdateDownload => {
+                            if let Some(cancel_tx) = active_download_cancel.take() {
+                                let _ = cancel_tx.send(true);
+                            }
+                        }
                         UiCommand::Shutdown(done_tx) => {
+                            if let Some(cancel_tx) = active_download_cancel.take() {
+                                let _ = cancel_tx.send(true);
+                            }
                             let sock = sock_rx.borrow().clone();
                             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                                 if let Ok(mut client) = IpcClient::connect(&sock).await {
@@ -1476,6 +1548,9 @@ async fn execute_command(socket_path: PathBuf, cmd: UiCommand, tx: UpdateSender)
         | UiCommand::StartDaemon { .. }
         | UiCommand::RestartDaemon
         | UiCommand::UpdateDaemon
+        | UiCommand::CheckAppUpdate { .. }
+        | UiCommand::DownloadAppUpdate { .. }
+        | UiCommand::CancelAppUpdateDownload
         | UiCommand::Shutdown(_) => {
             unreachable!()
         }

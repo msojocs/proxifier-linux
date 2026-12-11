@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use proxifier_core::chain::ProxyHealthSnapshot;
@@ -8,6 +9,8 @@ use proxifier_core::dns::FakeIpEntry;
 use proxifier_ipc::{
     ConnectionSnapshot, ConnectionStatus, DaemonEvent, DaemonStatus, LogEntry, TrafficSample,
 };
+
+use crate::updater::{DownloadProgress, UpdateCheckResult, UpdatePreferences};
 
 pub const MAX_UI_CONNECTIONS: usize = 5_000;
 pub const MAX_UI_TRAFFIC_SAMPLES: usize = 120;
@@ -203,6 +206,20 @@ pub struct DaemonUpdateInfo {
     pub will_install_systemd: bool,
 }
 
+/// Client-side state for application version update checks and background downloads.
+#[derive(Debug, Clone, Default)]
+pub struct AppUpdateState {
+    pub prefs: UpdatePreferences,
+    pub checking: bool,
+    pub last_check: Option<UpdateCheckResult>,
+    pub check_error: Option<String>,
+    pub selected_asset_idx: usize,
+    pub downloading: bool,
+    pub download_progress: Option<DownloadProgress>,
+    pub downloaded_path: Option<PathBuf>,
+    pub download_error: Option<String>,
+}
+
 /// Complete client-side UI state synchronized from `proxifierd` over UDS IPC.
 pub struct UiState {
     pub connected: bool,
@@ -215,6 +232,7 @@ pub struct UiState {
     pub daemon_update: Option<DaemonUpdateInfo>,
     pub dismissed_update_fingerprint: Option<String>,
     pub daemon_updating: bool,
+    pub app_update: AppUpdateState,
     pub profile: Option<ProfileConfig>,
     pub health: Vec<ProxyHealthSnapshot>,
     pub connections: Vec<ConnectionSnapshot>,
@@ -248,6 +266,10 @@ impl UiState {
             daemon_update: None,
             dismissed_update_fingerprint: None,
             daemon_updating: false,
+            app_update: AppUpdateState {
+                prefs: UpdatePreferences::load(),
+                ..AppUpdateState::default()
+            },
             profile: None,
             health: Vec::new(),
             connections: Vec::new(),

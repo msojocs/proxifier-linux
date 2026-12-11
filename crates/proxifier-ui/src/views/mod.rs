@@ -685,6 +685,84 @@ impl ProxifierApp {
             BridgeUpdate::DaemonUpdateFinished => {
                 self.state.daemon_updating = false;
             }
+            BridgeUpdate::AppUpdateCheckFinished(result) => {
+                self.state.app_update.checking = false;
+                match result {
+                    Ok(check) => {
+                        self.state.app_update.check_error = None;
+                        self.state.app_update.selected_asset_idx = check
+                            .latest
+                            .as_ref()
+                            .and_then(|rel| crate::updater::select_default_asset(&rel.assets))
+                            .unwrap_or(0);
+                        if check.update_available
+                            && let Some(ref rel) = check.latest
+                        {
+                            let msg = match self.lang {
+                                Lang::Zh => format!(
+                                    "发现新版本：{}（当前 v{}）",
+                                    rel.name, check.current_version
+                                ),
+                                Lang::En => format!(
+                                    "Update available: {} (current v{})",
+                                    rel.name, check.current_version
+                                ),
+                            };
+                            self.state.push_notification(NotificationKind::Info, msg);
+                        } else {
+                            self.state.push_notification(
+                                NotificationKind::Success,
+                                self.lang.t("当前已是最新版本", "You are already up to date"),
+                            );
+                        }
+                        self.state.app_update.last_check = Some(check);
+                    }
+                    Err(err) => {
+                        self.state.app_update.check_error = Some(err.clone());
+                        let msg = match self.lang {
+                            Lang::Zh => format!("检查更新失败：{err}"),
+                            Lang::En => format!("Update check failed: {err}"),
+                        };
+                        self.state.push_notification(NotificationKind::Error, msg);
+                    }
+                }
+            }
+            BridgeUpdate::AppUpdateDownloadProgress(progress) => {
+                if self.state.app_update.downloading {
+                    self.state.app_update.download_progress = Some(progress);
+                }
+            }
+            BridgeUpdate::AppUpdateDownloadFinished(result) => {
+                self.state.app_update.downloading = false;
+                match result {
+                    Ok(path) => {
+                        self.state.app_update.download_error = None;
+                        let display = path.display().to_string();
+                        self.state.app_update.downloaded_path = Some(path);
+                        let msg = match self.lang {
+                            Lang::Zh => format!("更新包下载完成：\n{display}"),
+                            Lang::En => format!("Update package downloaded:\n{display}"),
+                        };
+                        self.state.push_notification(NotificationKind::Success, msg);
+                    }
+                    Err(err) => {
+                        self.state.app_update.download_error = Some(err.clone());
+                        let msg = match self.lang {
+                            Lang::Zh => format!("下载更新包失败：{err}"),
+                            Lang::En => format!("Update download failed: {err}"),
+                        };
+                        self.state.push_notification(NotificationKind::Error, msg);
+                    }
+                }
+            }
+            BridgeUpdate::AppUpdateDownloadCancelled => {
+                self.state.app_update.downloading = false;
+                self.state.app_update.download_progress = None;
+                self.state.push_notification(
+                    NotificationKind::Info,
+                    self.lang.t("已取消下载更新包", "Update download cancelled"),
+                );
+            }
         }
         effects
     }

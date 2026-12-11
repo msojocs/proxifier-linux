@@ -5,6 +5,7 @@ mod icon;
 mod ipc_bridge;
 mod state;
 mod tray;
+mod updater;
 mod views;
 mod wayland_activation;
 
