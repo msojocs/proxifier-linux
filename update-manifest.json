@@ -1,24 +1,34 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-12T08:22:32Z",
+  "updated_at": "2026-12-12T10:25:50Z",
   "stable": null,
   "preview": {
     "tag_name": "preview",
-    "name": "Preview (0.1.0~preview.53d3e77)",
+    "name": "Preview (0.1.0~preview.d329b8b)",
     "prerelease": true,
-    "published_at": "2026-12-12T08:22:32Z",
+    "published_at": "2026-12-12T10:25:50Z",
     "html_url": "https://github.com/msojocs/proxifier-linux/releases/tag/preview",
-    "body": "Automated preview build from main (53d3e77).",
+    "body": "Automated preview build from main (d329b8b).",
     "assets": [
       {
-        "name": "proxifier-linux_0.1.0~preview.53d3e77_amd64.deb",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0~preview.53d3e77_amd64.deb",
-        "size": 20490188
+        "name": "proxifier-linux-0.1.0.preview.d329b8b-aarch64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0.preview.d329b8b-aarch64.tar.gz",
+        "size": 28937116
       },
       {
-        "name": "proxifier-linux-0.1.0~preview.53d3e77-x86_64.tar.gz",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0~preview.53d3e77-x86_64.tar.gz",
-        "size": 28664352
+        "name": "proxifier-linux-0.1.0.preview.d329b8b-x86_64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0.preview.d329b8b-x86_64.tar.gz",
+        "size": 28736813
+      },
+      {
+        "name": "proxifier-linux_0.1.0.preview.d329b8b_amd64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0.preview.d329b8b_amd64.deb",
+        "size": 20527636
+      },
+      {
+        "name": "proxifier-linux_0.1.0.preview.d329b8b_arm64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0.preview.d329b8b_arm64.deb",
+        "size": 19948068
       }
     ]
   }
