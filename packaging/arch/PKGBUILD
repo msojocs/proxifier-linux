@@ -1,6 +1,6 @@
 # Maintainer: msojocs <msojocs@github.com>
 pkgname=proxifier-linux
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Native Linux eBPF transparent proxy client and traffic controller (Rust + gpui-kit + Aya)"
 arch=('x86_64' 'aarch64')
