@@ -33,12 +33,17 @@
 
 ## 安装
 
-可以从 GitHub [Releases](../../releases) 下载打包好的 `.deb` 安装包或 `.tar.gz` 压缩包（`main` 分支每次推送会自动更新 `preview` 预发布包，`v*` 标签会发布正式版）。
+可以从 GitHub [Releases](../../releases) 下载与系统架构匹配的安装包。
+
+| 系统架构（`uname -m`） | Debian / Ubuntu | 通用压缩包 |
+| --- | --- | --- |
+| `x86_64` | `*_amd64.deb` | `*-x86_64.tar.gz` |
+| `aarch64`（ARM64） | `*_arm64.deb` | `*-aarch64.tar.gz` |
 
 以 Debian / Ubuntu 为例：
 
 ```bash
-sudo dpkg -i proxifier-linux_*.deb
+sudo dpkg -i proxifier-linux_*_"$(dpkg --print-architecture)".deb
 
 # 将当前用户加入 proxifier 组，以便无密码通过桌面端控制守护进程
 sudo usermod -aG proxifier "$USER"

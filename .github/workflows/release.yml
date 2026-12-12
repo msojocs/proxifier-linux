@@ -8,16 +8,21 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
-  package-linux-x86_64:
-    name: Package Linux x86_64 (.tar.gz & .deb)
+  metadata:
+    name: Determine release metadata
     runs-on: ubuntu-24.04
+    outputs:
+      is_preview: ${{ steps.meta.outputs.is_preview }}
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +43,20 @@ jobs:
             echo "release_tag=preview" >> "${GITHUB_OUTPUT}"
             echo "release_name=Preview (${BASE_VER}~preview.${SHORT_SHA})" >> "${GITHUB_OUTPUT}"
           fi
+
+  package-linux:
+    name: Package Linux ${{ matrix.arch }} (.tar.gz & .deb)
+    needs: metadata
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
@@ -65,16 +84,57 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
 
       - name: Build Tarball & Debian package
         env:
-          VERSION: ${{ steps.meta.outputs.pkg_version }}
+          VERSION: ${{ needs.metadata.outputs.pkg_version }}
         run: |
-          VERSION="${VERSION}" ./packaging/scripts/build-tarball.sh
-          VERSION="${VERSION}" ./packaging/scripts/build-deb.sh
+          ./packaging/scripts/build-tarball.sh
+          ./packaging/scripts/build-deb.sh
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish Linux packages
+    needs: [metadata, package-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect Linux packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify packages before publishing
+        env:
+          VERSION: ${{ needs.metadata.outputs.pkg_version }}
+        run: |
+          for arch in x86_64 aarch64; do
+            test -s "dist/proxifier-linux-${VERSION}-${arch}.tar.gz"
+          done
+          for arch in amd64 arm64; do
+            deb="dist/proxifier-linux_${VERSION}_${arch}.deb"
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+          done
 
       - name: Reset rolling preview tag & old assets
-        if: steps.meta.outputs.is_preview == 'true'
+        if: needs.metadata.outputs.is_preview == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -83,11 +143,11 @@ jobs:
           git push -f origin refs/tags/preview
 
       - name: Publish Preview Release
-        if: steps.meta.outputs.is_preview == 'true'
+        if: needs.metadata.outputs.is_preview == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: preview
-          name: ${{ steps.meta.outputs.release_name }}
+          name: ${{ needs.metadata.outputs.release_name }}
           prerelease: true
           make_latest: false
           body: |
@@ -97,11 +157,11 @@ jobs:
             dist/*.deb
 
       - name: Publish Official Release
-        if: steps.meta.outputs.is_preview == 'false'
+        if: needs.metadata.outputs.is_preview == 'false'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.release_tag }}
-          name: ${{ steps.meta.outputs.release_name }}
+          tag_name: ${{ needs.metadata.outputs.release_tag }}
+          name: ${{ needs.metadata.outputs.release_name }}
           prerelease: false
           make_latest: true
           generate_release_notes: true
@@ -111,9 +171,9 @@ jobs:
 
       - name: Publish static update-manifest.json (rate-limit-free)
         env:
-          IS_PREVIEW: ${{ steps.meta.outputs.is_preview }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          IS_PREVIEW: ${{ needs.metadata.outputs.is_preview }}
+          RELEASE_TAG: ${{ needs.metadata.outputs.release_tag }}
+          RELEASE_NAME: ${{ needs.metadata.outputs.release_name }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
