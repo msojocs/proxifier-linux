@@ -833,6 +833,7 @@ impl CompiledRuleSet {
                         s.contains("docker")
                             || s.contains("containerd")
                             || s.contains("podman")
+                            || s.contains("libpod")
                             || s.contains("crio")
                             || s.contains("kubepods")
                     });
@@ -945,6 +946,76 @@ impl CompiledRuleSet {
             {
                 return true;
             }
+        }
+        false
+    }
+
+    /// Returns `true` if a DNS query for `domain` (optionally attributed to a process) could
+    /// potentially match a `Proxy` or `Chain` rule (or `Proxy`/`Chain` default action), meaning
+    /// Fake-IP resolution is meaningful if local DNS is unavailable.
+    ///
+    /// When this returns `false`, returning a Fake-IP would only force a Direct connection
+    /// through userspace (breaking P2P hole-punching and blackholing non-intercepted UDP).
+    pub fn dns_query_may_use_proxy(
+        &self,
+        domain: &str,
+        app_name: Option<&str>,
+        exe_path: Option<&str>,
+        uid: Option<u32>,
+        cgroup_path: Option<&str>,
+        container_id: Option<&str>,
+    ) -> bool {
+        if matches!(
+            self.default_action,
+            RuleAction::Proxy { .. } | RuleAction::Chain { .. }
+        ) {
+            return true;
+        }
+        let dummy_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        for rule in &self.rules {
+            if !rule.enabled {
+                continue;
+            }
+            if !matches!(
+                rule.action,
+                RuleAction::Proxy { .. } | RuleAction::Chain { .. }
+            ) {
+                continue;
+            }
+            if !rule.apps.is_empty()
+                && let Some(app) = app_name
+                && !rule.apps.iter().any(|p| p.matches(app, exe_path))
+            {
+                continue;
+            }
+            if !rule.uids.is_empty()
+                && let Some(u) = uid
+                && !rule.uids.iter().any(|r| r.contains(u))
+            {
+                continue;
+            }
+            if !rule.cgroups.is_empty()
+                && let Some(cg) = cgroup_path
+                && !rule.cgroups.iter().any(|p| p.matches(cg))
+            {
+                continue;
+            }
+            if !rule.container_ids.is_empty()
+                && app_name.is_some()
+                && !container_id
+                    .is_some_and(|cid| rule.container_ids.iter().any(|p| p.matches(cid)))
+            {
+                continue;
+            }
+            if !rule.hosts.is_empty()
+                && !rule
+                    .hosts
+                    .iter()
+                    .any(|h| h.is_domain_pattern() && h.matches(dummy_ip, Some(domain)))
+            {
+                continue;
+            }
+            return true;
         }
         false
     }
@@ -1465,7 +1536,7 @@ action = { type = "proxy", proxy_id = "local-socks5" }
 
 [[rules]]
 name = "Docker"
-cgroups = ["*docker*"]
+cgroups = ["/system.slice/docker-*.scope", "*/libpod-*.scope"]
 action = { type = "proxy", proxy_id = "local-socks5" }
 
 [default_action]
@@ -1495,6 +1566,34 @@ type = "direct"
         assert!(compiled.domain_may_need_userspace("api.github.com"));
         assert!(compiled.domain_may_need_userspace("play.googleapis.com"));
         assert!(!compiled.domain_may_need_userspace("rs-ny.rustdesk.com"));
+
+        // Direct/P2P app resolving non-proxy domain should never receive Fake-IP.
+        assert!(!compiled.dns_query_may_use_proxy(
+            "rs-ny.rustdesk.com",
+            Some("rustdesk"),
+            Some("/usr/share/rustdesk/rustdesk"),
+            Some(1000),
+            Some("/user.slice/user-1000.slice/session-1.scope"),
+            None,
+        ));
+        // Same app resolving a proxy-matched domain still allows Fake-IP fallback.
+        assert!(compiled.dns_query_may_use_proxy(
+            "api.github.com",
+            Some("rustdesk"),
+            Some("/usr/share/rustdesk/rustdesk"),
+            Some(1000),
+            Some("/user.slice/user-1000.slice/session-1.scope"),
+            None,
+        ));
+        // App matched by a proxy rule (curl) allows Fake-IP fallback for any domain.
+        assert!(compiled.dns_query_may_use_proxy(
+            "example.com",
+            Some("curl"),
+            Some("/usr/bin/curl"),
+            Some(1000),
+            Some("/user.slice/user-1000.slice/session-1.scope"),
+            None,
+        ));
 
         // Without built-in DNS, domain rules require userspace SNI sniffing so default stays InspectInUserspace.
         let plan_no_dns = compiled.build_kernel_offload_plan_for_profile(false, None, None);

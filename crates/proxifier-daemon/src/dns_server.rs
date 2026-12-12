@@ -2,6 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use proxifier_common::ConnMeta;
 use proxifier_core::config::ProfileConfig;
 use proxifier_core::dns::{extract_answer_ips, parse_dns_question};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -173,35 +174,63 @@ pub fn spawn_dns_servers(listeners: BoundDnsListeners, ctx: Arc<DaemonContext>) 
     }
 }
 
-async fn resolve_dns_query(query: &[u8], ctx: &DaemonContext) -> Result<Vec<u8>, proxifier_core::dns::DnsError> {
+async fn resolve_dns_query(
+    query: &[u8],
+    peer_meta: Option<ConnMeta>,
+    ctx: &DaemonContext,
+) -> Result<Vec<u8>, proxifier_core::dns::DnsError> {
     let rt = ctx.active.load();
     let mut force_local = false;
 
-    if rt.profile.daemon.detect_dns_loop
-        && let Ok((_, _, q)) = parse_dns_question(query)
-    {
+    if let Ok((_, _, q)) = parse_dns_question(query) {
         let qname_lc = q.qname.trim().trim_end_matches('.').to_ascii_lowercase();
-        let is_proxy_host = rt.profile.proxies.iter().any(|p| {
-            p.address
-                .trim()
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&qname_lc)
-        });
-        let (is_loop, should_log) = ctx.loop_detector.check_dns_loop(&qname_lc, is_proxy_host);
-        if is_loop {
-            force_local = true;
-            if should_log {
-                warn!(
-                    domain = %qname_lc,
-                    proxy_host = is_proxy_host,
-                    "infinite DNS resolution loop detected; bypassing Fake-IP"
-                );
-                ctx.push_log(
-                    "WARN",
-                    format!(
-                        "Infinite DNS resolution loop detected for \"{qname_lc}\"; bypassing Fake-IP to resolve directly"
-                    ),
-                );
+
+        // Avoid returning Fake-IPs for queries that can never match any Proxy/Chain rule
+        // (unless leak_prevention is enabled), so Direct/P2P apps like RustDesk always
+        // get real IPs and stay on the kernel fast-path.
+        if !rt.profile.daemon.leak_prevention {
+            let proc_info = peer_meta.map(|m| (m.uid, ctx.proc_cache.resolve(m.pid, &m.comm)));
+            let may_use_proxy = match &proc_info {
+                Some((uid, info)) => rt.rules.dns_query_may_use_proxy(
+                    &qname_lc,
+                    Some(info.display_name()),
+                    info.exe_path.as_deref(),
+                    Some(*uid),
+                    info.cgroup_path.as_deref(),
+                    info.container_id.as_deref(),
+                ),
+                None => rt
+                    .rules
+                    .dns_query_may_use_proxy(&qname_lc, None, None, None, None, None),
+            };
+            if !may_use_proxy {
+                force_local = true;
+            }
+        }
+
+        if rt.profile.daemon.detect_dns_loop {
+            let is_proxy_host = rt.profile.proxies.iter().any(|p| {
+                p.address
+                    .trim()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&qname_lc)
+            });
+            let (is_loop, should_log) = ctx.loop_detector.check_dns_loop(&qname_lc, is_proxy_host);
+            if is_loop {
+                force_local = true;
+                if should_log {
+                    warn!(
+                        domain = %qname_lc,
+                        proxy_host = is_proxy_host,
+                        "infinite DNS resolution loop detected; bypassing Fake-IP"
+                    );
+                    ctx.push_log(
+                        "WARN",
+                        format!(
+                            "Infinite DNS resolution loop detected for \"{qname_lc}\"; bypassing Fake-IP to resolve directly"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -223,10 +252,11 @@ async fn udp_dns_loop(sock: Arc<UdpSocket>, ctx: Arc<DaemonContext>) {
         match sock.recv_from(&mut buf).await {
             Ok((n, peer)) => {
                 let query = buf[..n].to_vec();
+                let peer_meta = ctx.ebpf.as_ref().and_then(|e| e.lookup_udp_meta(peer));
                 let sock_clone = Arc::clone(&sock);
                 let ctx_clone = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    match resolve_dns_query(&query, &ctx_clone).await {
+                    match resolve_dns_query(&query, peer_meta, &ctx_clone).await {
                         Ok(resp) => {
                             let _ = sock_clone.send_to(&resp, peer).await;
                         }
@@ -249,7 +279,7 @@ async fn tcp_dns_loop(listener: TcpListener, ctx: Arc<DaemonContext>) {
             Ok((stream, peer)) => {
                 let ctx_clone = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_tcp_dns(stream, ctx_clone).await {
+                    if let Err(err) = handle_tcp_dns(stream, peer, ctx_clone).await {
                         debug!(peer = %peer, "TCP DNS session ended: {err}");
                     }
                 });
@@ -261,7 +291,15 @@ async fn tcp_dns_loop(listener: TcpListener, ctx: Arc<DaemonContext>) {
     }
 }
 
-async fn handle_tcp_dns(mut stream: TcpStream, ctx: Arc<DaemonContext>) -> Result<()> {
+async fn handle_tcp_dns(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    ctx: Arc<DaemonContext>,
+) -> Result<()> {
+    let peer_meta = ctx
+        .ebpf
+        .as_ref()
+        .and_then(|e| e.lookup_conn_meta(&stream, peer));
     // RFC 1035 Section 4.2.2: TCP DNS messages are prefixed with a 2-byte length.
     loop {
         let mut len_buf = [0u8; 2];
@@ -275,7 +313,7 @@ async fn handle_tcp_dns(mut stream: TcpStream, ctx: Arc<DaemonContext>) -> Resul
         let mut query = vec![0u8; len];
         stream.read_exact(&mut query).await?;
 
-        if let Ok(resp) = resolve_dns_query(&query, &ctx).await {
+        if let Ok(resp) = resolve_dns_query(&query, peer_meta, &ctx).await {
             let resp_len = (resp.len() as u16).to_be_bytes();
             stream.write_all(&resp_len).await?;
             stream.write_all(&resp).await?;

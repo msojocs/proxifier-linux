@@ -108,6 +108,18 @@ fn is_loopback_v4(ip_be: u32) -> bool {
     first_octet == 127 || ip_be == 0
 }
 
+/// Returns true for IPv4 broadcast (`255.255.255.255`), multicast (`224.0.0.0/4`),
+/// and link-local (`169.254.0.0/16`) destinations that must always stay native on the LAN
+/// (e.g. RustDesk LAN discovery, mDNS, SSDP, P2P probes).
+#[inline(always)]
+fn is_lan_special_v4(ip_be: u32) -> bool {
+    if ip_be == u32::MAX {
+        return true;
+    }
+    let b = ip_be.to_ne_bytes();
+    (b[0] & 0xf0) == 0xe0 || (b[0] == 169 && b[1] == 254)
+}
+
 #[inline(always)]
 fn is_systemd_resolved_stub(ip_be: u32) -> bool {
     ip_be == u32::from_ne_bytes([127, 0, 0, 53])
@@ -118,6 +130,12 @@ fn is_loopback_v6(ip6: [u32; 4]) -> bool {
     let is_v6_loopback = ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 1u32.to_be();
     let is_unspec = ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 0;
     is_v6_loopback || is_unspec
+}
+
+/// Returns true for IPv6 multicast (`ff00::/8`) and link-local (`fe80::/10`) destinations.
+#[inline(always)]
+fn is_lan_special_v6(ip6_bytes: &[u8; 16]) -> bool {
+    ip6_bytes[0] == 0xff || (ip6_bytes[0] == 0xfe && (ip6_bytes[1] & 0xc0) == 0x80)
 }
 
 #[inline(always)]
@@ -318,7 +336,7 @@ fn handle_sock_addr_v4(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
         return Ok(1);
     }
 
-    if is_loopback_v4(orig_ip_be) {
+    if is_loopback_v4(orig_ip_be) || is_lan_special_v4(orig_ip_be) {
         return Ok(1);
     }
 
@@ -538,13 +556,33 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
     let orig_ip_bytes = ip6_words_to_bytes(ip6);
 
     // DNS interception over IPv6 (including ::ffff:127.0.0.53:53).
+    // Processes explicitly offloaded to kernel Direct (`PID_FAST_POLICY` / `COMM_FAST_POLICY`)
+    // bypass DNS interception so they always receive real IPs and never Fake-IPs.
     let is_dns_target = orig_port == DNS_PORT && cfg.intercept_dns != 0 && cfg.dns_port_v6 != 0;
     if is_dns_target && (!v4_mapped || !is_loopback_v4(ip6[3]) || is_systemd_resolved_stub(ip6[3]))
     {
+        let comm = current_comm();
+        let explicit_direct = if let Some(a) = unsafe { PID_FAST_POLICY.get(&pid) } {
+            matches!(
+                FastAction::from_u8(*a),
+                FastAction::DirectWithStats | FastAction::BypassSilent
+            )
+        } else {
+            let comm_key = lowercase_comm(comm);
+            unsafe { COMM_FAST_POLICY.get(&comm_key) }.is_some_and(|a| {
+                matches!(
+                    FastAction::from_u8(*a),
+                    FastAction::DirectWithStats | FastAction::BypassSilent
+                )
+            })
+        };
+        if explicit_direct {
+            return Ok(1);
+        }
+
         let uid = bpf_get_current_uid_gid() as u32;
         let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
         let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr() as *mut _) };
-        let comm = current_comm();
 
         if cookie != 0 {
             let meta = ConnMeta {
@@ -581,7 +619,11 @@ fn handle_sock_addr_v6(ctx: SockAddrContext, is_sendmsg: bool) -> Result<i32, i6
         return Ok(1);
     }
 
-    if v4_mapped && is_loopback_v4(ip6[3]) {
+    if v4_mapped {
+        if is_loopback_v4(ip6[3]) || is_lan_special_v4(ip6[3]) {
+            return Ok(1);
+        }
+    } else if is_lan_special_v6(&orig_ip_bytes) {
         return Ok(1);
     }
 

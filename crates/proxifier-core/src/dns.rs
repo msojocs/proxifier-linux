@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -341,6 +341,8 @@ pub struct DnsEngine {
     local_ip_cache: Mutex<LruCache<IpAddr, (String, Instant)>>,
     /// Tracks whether local upstream DNS is currently reachable (used in `DnsMode::Auto`).
     local_dns_available: AtomicBool,
+    /// Consecutive upstream DNS timeouts before flipping `local_dns_available` to `false`.
+    consecutive_upstream_failures: AtomicU32,
 }
 
 impl DnsEngine {
@@ -397,6 +399,7 @@ impl DnsEngine {
             fake_ip: Mutex::new(FakeIpState::new(v4_net, v6_net, 32768)),
             local_ip_cache: Mutex::new(LruCache::new(NonZeroUsize::new(16384).unwrap())),
             local_dns_available: AtomicBool::new(true),
+            consecutive_upstream_failures: AtomicU32::new(0),
         })
     }
 
@@ -509,6 +512,8 @@ impl DnsEngine {
         // Local upstream forwarding
         match self.forward_to_upstream(query).await {
             Ok(resp) => {
+                self.consecutive_upstream_failures
+                    .store(0, Ordering::Relaxed);
                 if self.config.mode == DnsMode::Auto
                     && !self.local_dns_available.swap(true, Ordering::Relaxed)
                 {
@@ -526,12 +531,21 @@ impl DnsEngine {
             }
             Err(err) => {
                 if force_local {
-                    // Do not fall back to Fake-IP when breaking a DNS loop; return SERVFAIL (rcode=2).
+                    // Do not fall back to Fake-IP when breaking a DNS loop or resolving Direct-only traffic.
                     return Ok(build_empty_response(query, &q, 2));
                 }
-                // In Auto mode, fall back immediately to Fake-IP if local DNS failed!
+                // In Auto mode, fall back to Fake-IP for this query, but require consecutive
+                // upstream failures before flipping global `local_dns_available` to false so a
+                // single transient packet loss does not force unrelated apps into Fake-IP mode.
                 if self.config.mode == DnsMode::Auto && !self.is_excluded(&q.qname) {
-                    if self.local_dns_available.swap(false, Ordering::Relaxed) {
+                    const AUTO_FAILOVER_THRESHOLD: u32 = 3;
+                    let failures = self
+                        .consecutive_upstream_failures
+                        .fetch_add(1, Ordering::Relaxed)
+                        .saturating_add(1);
+                    if failures >= AUTO_FAILOVER_THRESHOLD
+                        && self.local_dns_available.swap(false, Ordering::Relaxed)
+                    {
                         warn!(
                             "(Auto DNS) Local DNS service unavailable ({err}); switching to proxy Fake-IP resolution"
                         );
