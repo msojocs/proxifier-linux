@@ -146,11 +146,13 @@ pub struct SimulationOutput {
     pub action: RuleAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum NotificationKind {
     Info,
     Success,
+    DownloadComplete(DownloadedUpdate),
+    UpdateInstalled,
     Warning,
     Error,
 }
@@ -206,14 +208,26 @@ pub struct DaemonUpdateInfo {
     pub will_install_systemd: bool,
 }
 
+/// Metadata for a downloaded application update package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedUpdate {
+    pub path: PathBuf,
+    pub release_name: String,
+    pub asset_name: String,
+    pub prerelease: bool,
+}
+
 /// Client-side state for application version update checks and background downloads.
 #[derive(Debug, Clone, Default)]
 pub struct AppUpdateState {
     pub prefs: UpdatePreferences,
     pub checking: bool,
     pub downloading: bool,
+    pub downloading_release: Option<(String, bool)>,
     pub download_progress: Option<DownloadProgress>,
-    pub downloaded_path: Option<PathBuf>,
+    pub downloaded: Option<DownloadedUpdate>,
+    pub installing: bool,
+    pub installed_release: Option<String>,
     pub download_error: Option<String>,
 }
 

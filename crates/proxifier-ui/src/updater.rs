@@ -1265,6 +1265,179 @@ async fn download_single_stream(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageInstallMethod {
+    AptGet,
+    Dpkg,
+    Dnf,
+    Rpm,
+    Manual,
+}
+
+impl PackageInstallMethod {
+    pub fn supports_direct_install(self) -> bool {
+        !matches!(self, Self::Manual)
+    }
+
+    pub fn command_preview(self, path: &Path) -> Option<String> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("package");
+        match self {
+            Self::AptGet => Some(format!("pkexec apt-get install -y --allow-downgrades ./{name}")),
+            Self::Dpkg => Some(format!("pkexec dpkg -i ./{name}")),
+            Self::Dnf => Some(format!("pkexec dnf install -y ./{name}")),
+            Self::Rpm => Some(format!("pkexec rpm -Uvh --oldpackage ./{name}")),
+            Self::Manual => None,
+        }
+    }
+
+    fn pkexec_args(self, path: &Path) -> Option<Vec<String>> {
+        let path_str = path.to_string_lossy().into_owned();
+        match self {
+            Self::AptGet => Some(vec![
+                "apt-get".into(),
+                "install".into(),
+                "-y".into(),
+                "--allow-downgrades".into(),
+                path_str,
+            ]),
+            Self::Dpkg => Some(vec!["dpkg".into(), "-i".into(), path_str]),
+            Self::Dnf => Some(vec!["dnf".into(), "install".into(), "-y".into(), path_str]),
+            Self::Rpm => Some(vec![
+                "rpm".into(),
+                "-Uvh".into(),
+                "--oldpackage".into(),
+                path_str,
+            ]),
+            Self::Manual => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    Cancelled,
+    NotFound,
+    Unsupported,
+    Failed(String),
+}
+
+fn command_exists(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file()
+    })
+}
+
+pub fn detect_install_method(path: &Path) -> PackageInstallMethod {
+    detect_install_method_with(path, command_exists)
+}
+
+fn detect_install_method_with(
+    path: &Path,
+    has_command: impl Fn(&str) -> bool,
+) -> PackageInstallMethod {
+    if !has_command("pkexec") {
+        return PackageInstallMethod::Manual;
+    }
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lower.ends_with(".deb") {
+        if has_command("apt-get") {
+            PackageInstallMethod::AptGet
+        } else if has_command("dpkg") {
+            PackageInstallMethod::Dpkg
+        } else {
+            PackageInstallMethod::Manual
+        }
+    } else if lower.ends_with(".rpm") {
+        if has_command("dnf") {
+            PackageInstallMethod::Dnf
+        } else if has_command("rpm") {
+            PackageInstallMethod::Rpm
+        } else {
+            PackageInstallMethod::Manual
+        }
+    } else {
+        PackageInstallMethod::Manual
+    }
+}
+
+/// Installs a downloaded `.deb` or `.rpm` update package via Polkit (`pkexec`).
+pub async fn install_package(path: &Path) -> Result<(), InstallError> {
+    if !path.is_file() {
+        return Err(InstallError::NotFound);
+    }
+    let method = detect_install_method(path);
+    let Some(args) = method.pkexec_args(path) else {
+        return Err(InstallError::Unsupported);
+    };
+
+    let output = tokio::process::Command::new("pkexec")
+        .args(&args)
+        .output()
+        .await
+        .map_err(|err| InstallError::Failed(format!("failed to invoke pkexec: {err}")))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    if matches!(output.status.code(), Some(126 | 127)) {
+        return Err(InstallError::Cancelled);
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = stderr
+        .lines()
+        .chain(stdout.lines())
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .unwrap_or_else(|| format!("exit status {}", output.status));
+    Err(InstallError::Failed(detail))
+}
+
+fn resolve_restart_executable(exe: &Path) -> PathBuf {
+    let raw = exe.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        let candidate = PathBuf::from(stripped);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if exe.is_file() {
+        return exe.to_path_buf();
+    }
+    let system_bin = PathBuf::from("/usr/bin/proxifier-ui");
+    if system_bin.is_file() {
+        return system_bin;
+    }
+    exe.to_path_buf()
+}
+
+/// Spawns a fresh instance of the current UI executable so a newly installed
+/// package takes effect after quitting the running process.
+pub fn restart_current_app() -> Result<(), String> {
+    let current = std::env::current_exe()
+        .map_err(|err| format!("failed to locate current executable: {err}"))?;
+    let target = resolve_restart_executable(&current);
+    std::process::Command::new(&target)
+        .args(std::env::args_os().skip(1))
+        .spawn()
+        .map_err(|err| format!("failed to launch {}: {err}", target.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,6 +1863,55 @@ mod tests {
 
         let got = fs::read(&saved).unwrap();
         assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_install_method_matches_package_type_and_tools() {
+        let deb = Path::new("/tmp/proxifier-linux_0.2.0_amd64.deb");
+        let rpm = Path::new("/tmp/proxifier-linux-0.2.0-1.x86_64.rpm");
+        let tar = Path::new("/tmp/proxifier-linux-0.2.0-x86_64.tar.gz");
+
+        assert_eq!(
+            detect_install_method_with(deb, |c| matches!(c, "pkexec" | "apt-get" | "dpkg")),
+            PackageInstallMethod::AptGet
+        );
+        assert_eq!(
+            detect_install_method_with(deb, |c| matches!(c, "pkexec" | "dpkg")),
+            PackageInstallMethod::Dpkg
+        );
+        assert_eq!(
+            detect_install_method_with(deb, |c| c == "apt-get"),
+            PackageInstallMethod::Manual
+        );
+        assert_eq!(
+            detect_install_method_with(rpm, |c| matches!(c, "pkexec" | "dnf" | "rpm")),
+            PackageInstallMethod::Dnf
+        );
+        assert_eq!(
+            detect_install_method_with(rpm, |c| matches!(c, "pkexec" | "rpm")),
+            PackageInstallMethod::Rpm
+        );
+        assert_eq!(
+            detect_install_method_with(tar, |_| true),
+            PackageInstallMethod::Manual
+        );
+    }
+
+    #[test]
+    fn resolve_restart_executable_strips_deleted_suffix_when_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "proxifier-updater-restart-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("proxifier-ui");
+        fs::write(&bin, b"new-binary").unwrap();
+
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(resolve_restart_executable(&deleted), bin);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

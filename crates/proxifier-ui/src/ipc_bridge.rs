@@ -16,8 +16,8 @@ use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 use crate::state::DaemonUpdateInfo;
 use crate::updater::{
-    default_download_dir, download_asset_multithreaded, DownloadError, DownloadProgress,
-    ReleaseAsset, UpdateChannel, UpdateCheckResult,
+    default_download_dir, download_asset_multithreaded, install_package, DownloadError,
+    DownloadProgress, InstallError, ReleaseAsset, UpdateChannel, UpdateCheckResult,
 };
 
 /// Capacity of the bounded bridge→UI update channel. State updates block the
@@ -81,6 +81,9 @@ pub enum UiCommand {
         asset: ReleaseAsset,
     },
     CancelAppUpdateDownload,
+    InstallAppUpdate {
+        path: PathBuf,
+    },
     Shutdown(std_mpsc::SyncSender<()>),
 }
 
@@ -120,6 +123,7 @@ pub enum BridgeUpdate {
     AppUpdateDownloadProgress(DownloadProgress),
     AppUpdateDownloadFinished(Result<PathBuf, String>),
     AppUpdateDownloadCancelled,
+    AppUpdateInstallFinished(Result<(), InstallError>),
 }
 
 /// Handle held by the GPUI root view and system tray to talk to `proxifierd`.
@@ -273,6 +277,13 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                             if let Some(cancel_tx) = active_download_cancel.take() {
                                 let _ = cancel_tx.send(true);
                             }
+                        }
+                        UiCommand::InstallAppUpdate { path } => {
+                            let tx = upd_tx.clone();
+                            tokio::spawn(async move {
+                                let res = install_package(&path).await;
+                                let _ = tx.send(BridgeUpdate::AppUpdateInstallFinished(res));
+                            });
                         }
                         UiCommand::Shutdown(done_tx) => {
                             if let Some(cancel_tx) = active_download_cancel.take() {
@@ -1549,6 +1560,7 @@ async fn execute_command(socket_path: PathBuf, cmd: UiCommand, tx: UpdateSender)
         | UiCommand::CheckAppUpdate { .. }
         | UiCommand::DownloadAppUpdate { .. }
         | UiCommand::CancelAppUpdateDownload
+        | UiCommand::InstallAppUpdate { .. }
         | UiCommand::Shutdown(_) => {
             unreachable!()
         }

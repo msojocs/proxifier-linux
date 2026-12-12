@@ -41,9 +41,11 @@ use crate::appearance::Appearance;
 use crate::i18n::Lang;
 use crate::ipc_bridge::{BridgeUpdate, IpcBridgeHandle, UiCommand};
 use crate::state::{
-    format_rate, scan_network_interfaces, ActiveModal, BottomDockTab, ConnSortCol, LogFontSize,
-    LogVerbosity, NavTab, NotificationKind, SimulationOutput, UiState, MAX_UI_TRAFFIC_SAMPLES,
+    format_rate, scan_network_interfaces, ActiveModal, BottomDockTab, ConnSortCol,
+    DownloadedUpdate, LogFontSize, LogVerbosity, NavTab, NotificationKind, SimulationOutput,
+    UiState, MAX_UI_TRAFFIC_SAMPLES,
 };
+use crate::updater::{detect_install_method, InstallError};
 use crate::tray::TrayHandles;
 
 pub type SharedUpdatesReceiver = Arc<Mutex<std_mpsc::Receiver<BridgeUpdate>>>;
@@ -702,16 +704,31 @@ impl ProxifierApp {
             BridgeUpdate::AppUpdateDownloadFinished(result) => {
                 self.state.app_update.downloading = false;
                 self.state.app_update.download_progress = None;
+                let release_meta = self.state.app_update.downloading_release.take();
                 match result {
                     Ok(path) => {
                         self.state.app_update.download_error = None;
-                        let display = path.display().to_string();
-                        self.state.app_update.downloaded_path = Some(path);
-                        let msg = match self.lang {
-                            Lang::Zh => format!("更新包下载完成：\n{display}"),
-                            Lang::En => format!("Update package downloaded:\n{display}"),
+                        let asset_name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("proxifier-update")
+                            .to_string();
+                        let (release_name, prerelease) =
+                            release_meta.unwrap_or_else(|| (asset_name.clone(), false));
+                        let pkg = DownloadedUpdate {
+                            path,
+                            release_name: release_name.clone(),
+                            asset_name: asset_name.clone(),
+                            prerelease,
                         };
-                        self.state.push_notification(NotificationKind::Success, msg);
+                        self.state.app_update.downloaded = Some(pkg.clone());
+                        let msg = if release_name == asset_name {
+                            asset_name
+                        } else {
+                            format!("{release_name}\n{asset_name}")
+                        };
+                        self.state
+                            .push_notification(NotificationKind::DownloadComplete(pkg), msg);
                     }
                     Err(err) => {
                         self.state.app_update.download_error = Some(err.clone());
@@ -726,10 +743,66 @@ impl ProxifierApp {
             BridgeUpdate::AppUpdateDownloadCancelled => {
                 self.state.app_update.downloading = false;
                 self.state.app_update.download_progress = None;
+                self.state.app_update.downloading_release = None;
                 self.state.push_notification(
                     NotificationKind::Info,
                     self.lang.t("已取消下载更新包", "Update download cancelled"),
                 );
+            }
+            BridgeUpdate::AppUpdateInstallFinished(result) => {
+                self.state.app_update.installing = false;
+                match result {
+                    Ok(()) => {
+                        let release_name = self
+                            .state
+                            .app_update
+                            .downloaded
+                            .take()
+                            .map(|pkg| pkg.release_name)
+                            .unwrap_or_default();
+                        self.state.app_update.installed_release = Some(release_name);
+                        self.state.push_notification(
+                            NotificationKind::UpdateInstalled,
+                            self.lang.t(
+                                "新版本已安装完成，重启应用后生效。",
+                                "The update has been installed. Restart the app to use the new version.",
+                            ),
+                        );
+                    }
+                    Err(InstallError::Cancelled) => {
+                        self.state.push_notification(
+                            NotificationKind::Info,
+                            self.lang
+                                .t("已取消安装更新", "Update installation cancelled"),
+                        );
+                    }
+                    Err(InstallError::NotFound) => {
+                        self.state.app_update.downloaded = None;
+                        self.state.push_notification(
+                            NotificationKind::Error,
+                            self.lang.t(
+                                "找不到安装包，请重新下载。",
+                                "Package not found. Please download it again.",
+                            ),
+                        );
+                    }
+                    Err(InstallError::Unsupported) => {
+                        self.state.push_notification(
+                            NotificationKind::Warning,
+                            self.lang.t(
+                                "当前安装包不支持自动安装，请打开所在目录手动安装。",
+                                "Automatic installation is unavailable for this package. Please install it manually.",
+                            ),
+                        );
+                    }
+                    Err(InstallError::Failed(err)) => {
+                        let msg = match self.lang {
+                            Lang::Zh => format!("安装更新失败：{err}"),
+                            Lang::En => format!("Update installation failed: {err}"),
+                        };
+                        self.state.push_notification(NotificationKind::Error, msg);
+                    }
+                }
             }
         }
         effects
@@ -2009,9 +2082,12 @@ impl ProxifierApp {
             return;
         }
         let lang = self.lang;
+        let app_weak = cx.weak_entity();
         for item in pending {
             let notif_type = match item.kind {
-                NotificationKind::Success => NotificationType::Success,
+                NotificationKind::Success
+                | NotificationKind::DownloadComplete(_)
+                | NotificationKind::UpdateInstalled => NotificationType::Success,
                 NotificationKind::Error => NotificationType::Error,
                 NotificationKind::Warning => NotificationType::Warning,
                 NotificationKind::Info => NotificationType::Info,
@@ -2066,6 +2142,50 @@ impl ProxifierApp {
                         })
                         .into_any_element()
                 });
+            let note = match item.kind {
+                NotificationKind::DownloadComplete(pkg) => {
+                    let can_install = detect_install_method(&pkg.path).supports_direct_install();
+                    let app_weak = app_weak.clone();
+                    note.id::<crate::state::AppUpdateState>()
+                        .title(lang.t("更新包已下载完成", "Update Package Ready"))
+                        .autohide(false)
+                        .action(move |_, _, cx| {
+                            let pkg = pkg.clone();
+                            let app_weak = app_weak.clone();
+                            Button::new("open-downloaded-package")
+                                .primary()
+                                .label(if can_install {
+                                    lang.t("安装更新", "Install Update")
+                                } else {
+                                    lang.t("查看安装包", "View Package")
+                                })
+                                .on_click(cx.listener(move |note, _, window, cx| {
+                                    note.dismiss(window, cx);
+                                    settings::show_downloaded_update_dialog(
+                                        pkg.clone(),
+                                        lang,
+                                        app_weak.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        })
+                }
+                NotificationKind::UpdateInstalled => note
+                    .id::<crate::state::AppUpdateState>()
+                    .title(lang.t("更新安装完成", "Update Installed"))
+                    .autohide(false)
+                    .action(move |_, _, cx| {
+                        Button::new("restart-after-update")
+                            .primary()
+                            .label(lang.t("立即重启", "Restart Now"))
+                            .on_click(cx.listener(move |note, _, window, cx| {
+                                note.dismiss(window, cx);
+                                settings::trigger_app_restart(lang, window, cx);
+                            }))
+                    }),
+                _ => note,
+            };
             window.push_notification(note, cx);
         }
     }
