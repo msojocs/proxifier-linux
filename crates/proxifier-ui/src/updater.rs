@@ -446,7 +446,15 @@ fn select_release_from_manifest(
     if let Some(stable) = manifest.stable {
         candidates.push(stable);
     }
-    if let Some(preview) = manifest.preview {
+    if let Some(mut preview) = manifest.preview {
+        let base = format!("https://github.com/{REPO_SLUG}/releases/download/preview/");
+        for asset in &mut preview.assets {
+            if asset.name.contains("~preview.")
+                && asset.download_url.strip_prefix(&base) == Some(asset.name.as_str())
+            {
+                asset.download_url = asset.download_url.replacen("~preview.", ".preview.", 1);
+            }
+        }
         candidates.push(preview);
     }
     select_release_from_infos(candidates, channel, current_version)
@@ -1345,6 +1353,52 @@ mod tests {
         assert!(res.update_available);
         assert!(res.latest.as_ref().unwrap().prerelease);
         assert_eq!(res.latest.as_ref().unwrap().tag_name, "preview");
+    }
+
+    #[test]
+    fn legacy_preview_manifest_uses_published_asset_urls_for_all_mirrors() {
+        let base = format!("https://github.com/{REPO_SLUG}/releases/download/preview/");
+        let mut preview = mock_release(
+            "preview",
+            "Preview (0.1.0~preview.53d3e77)",
+            true,
+            "2026-12-12T08:22:32Z",
+        );
+        let deb = "proxifier-linux_0.1.0~preview.53d3e77_amd64.deb";
+        let tar = "proxifier-linux-0.1.0~preview.53d3e77-aarch64.tar.gz";
+        preview.assets = vec![
+            ReleaseAsset {
+                name: deb.to_string(),
+                download_url: format!("{base}{deb}"),
+                size: 20490188,
+            },
+            ReleaseAsset {
+                name: tar.to_string(),
+                download_url: format!("{base}{tar}"),
+                size: 1024,
+            },
+            ReleaseAsset {
+                name: deb.to_string(),
+                download_url: format!("https://example.invalid/{deb}"),
+                size: 20490188,
+            },
+        ];
+        let manifest = UpdateManifest {
+            stable: None,
+            preview: Some(preview),
+        };
+        let result = select_release_from_manifest(manifest, UpdateChannel::Preview, "0.1.0");
+        let assets = result.latest.unwrap().assets;
+        assert_eq!(assets[0].name, deb);
+        let published = format!("{base}proxifier-linux_0.1.0.preview.53d3e77_amd64.deb");
+        let urls = download_url_candidates(&assets[0].download_url);
+        assert_eq!(urls[0], published);
+        assert!(urls.iter().all(|url| url.ends_with(&published)));
+        assert_eq!(
+            assets[1].download_url,
+            format!("{base}proxifier-linux-0.1.0.preview.53d3e77-aarch64.tar.gz")
+        );
+        assert_eq!(assets[2].download_url, format!("https://example.invalid/{deb}"));
     }
 
     #[test]

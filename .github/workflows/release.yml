@@ -143,6 +143,7 @@ jobs:
           git push -f origin refs/tags/preview
 
       - name: Publish Preview Release
+        id: preview
         if: needs.metadata.outputs.is_preview == 'true'
         uses: softprops/action-gh-release@v2
         with:
@@ -157,6 +158,7 @@ jobs:
             dist/*.deb
 
       - name: Publish Official Release
+        id: official
         if: needs.metadata.outputs.is_preview == 'false'
         uses: softprops/action-gh-release@v2
         with:
@@ -174,6 +176,7 @@ jobs:
           IS_PREVIEW: ${{ needs.metadata.outputs.is_preview }}
           RELEASE_TAG: ${{ needs.metadata.outputs.release_tag }}
           RELEASE_NAME: ${{ needs.metadata.outputs.release_name }}
+          RELEASE_ASSETS: ${{ steps.preview.outputs.assets || steps.official.outputs.assets }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
@@ -211,15 +214,21 @@ jobs:
           sha = os.environ["SHA"]
           now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+          published = json.loads(os.environ["RELEASE_ASSETS"])
+          packages = glob.glob("dist/*.deb") + glob.glob("dist/*.tar.gz")
+          expected_sizes = sorted(os.path.getsize(path) for path in packages)
+          if not published or sorted(asset["size"] for asset in published) != expected_sizes:
+              raise SystemExit("Published assets do not match the built packages")
+
           assets = []
-          for pattern in ("dist/*.deb", "dist/*.tar.gz", "dist/*.rpm"):
-              for path in sorted(glob.glob(pattern)):
-                  fname = os.path.basename(path)
-                  assets.append({
-                      "name": fname,
-                      "download_url": f"https://github.com/{repo}/releases/download/{tag}/{fname}",
-                      "size": os.path.getsize(path),
-                  })
+          for asset in sorted(published, key=lambda item: item["name"]):
+              if asset["state"] != "uploaded" or not asset["browser_download_url"]:
+                  raise SystemExit(f"Release asset is not ready: {asset['name']}")
+              assets.append({
+                  "name": asset["name"],
+                  "download_url": asset["browser_download_url"],
+                  "size": asset["size"],
+              })
 
           entry = {
               "tag_name": tag,
