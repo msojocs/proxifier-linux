@@ -79,7 +79,6 @@ pub enum UiCommand {
     },
     DownloadAppUpdate {
         asset: ReleaseAsset,
-        threads: usize,
     },
     CancelAppUpdateDownload,
     Shutdown(std_mpsc::SyncSender<()>),
@@ -232,7 +231,7 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                                 let _ = tx.send(BridgeUpdate::AppUpdateCheckFinished(res));
                             });
                         }
-                        UiCommand::DownloadAppUpdate { asset, threads } => {
+                        UiCommand::DownloadAppUpdate { asset } => {
                             if let Some(prev_cancel) = active_download_cancel.take() {
                                 let _ = prev_cancel.send(true);
                             }
@@ -245,7 +244,6 @@ pub fn spawn_ipc_bridge(socket_path: PathBuf) -> (IpcBridgeHandle, std_mpsc::Rec
                                 let res = download_asset_multithreaded(
                                     &asset,
                                     &dest_dir,
-                                    threads,
                                     cancel_rx,
                                     move |progress| {
                                         let _ = tx_progress.try_send(

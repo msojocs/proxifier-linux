@@ -10,7 +10,7 @@ use proxifier_ipc::{
     ConnectionSnapshot, ConnectionStatus, DaemonEvent, DaemonStatus, LogEntry, TrafficSample,
 };
 
-use crate::updater::{DownloadProgress, UpdateCheckResult, UpdatePreferences};
+use crate::updater::{DownloadProgress, UpdatePreferences};
 
 pub const MAX_UI_CONNECTIONS: usize = 5_000;
 pub const MAX_UI_TRAFFIC_SAMPLES: usize = 120;
@@ -211,9 +211,6 @@ pub struct DaemonUpdateInfo {
 pub struct AppUpdateState {
     pub prefs: UpdatePreferences,
     pub checking: bool,
-    pub last_check: Option<UpdateCheckResult>,
-    pub check_error: Option<String>,
-    pub selected_asset_idx: usize,
     pub downloading: bool,
     pub download_progress: Option<DownloadProgress>,
     pub downloaded_path: Option<PathBuf>,

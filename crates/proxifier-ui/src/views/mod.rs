@@ -419,7 +419,7 @@ impl ProxifierApp {
                 let ok = this.update_in(cx, |app, window, cx| {
                     let mut effects = UpdateEffects::default();
                     for msg in batch {
-                        effects.merge(app.handle_bridge_update(msg));
+                        effects.merge(app.handle_bridge_update(msg, window, cx));
                     }
                     app.flush_notifications(window, cx);
                     if app.state.prune_expired_connections() {
@@ -540,7 +540,12 @@ impl ProxifierApp {
     /// Applies one bridge update and reports which parts of the UI it affects.
     /// Log and connection events are flagged separately so the poll loop can
     /// repaint only the corresponding visible view.
-    fn handle_bridge_update(&mut self, msg: BridgeUpdate) -> UpdateEffects {
+    fn handle_bridge_update(
+        &mut self,
+        msg: BridgeUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> UpdateEffects {
         let mut effects = UpdateEffects {
             repaint: true,
             ..UpdateEffects::default()
@@ -687,45 +692,7 @@ impl ProxifierApp {
             }
             BridgeUpdate::AppUpdateCheckFinished(result) => {
                 self.state.app_update.checking = false;
-                match result {
-                    Ok(check) => {
-                        self.state.app_update.check_error = None;
-                        self.state.app_update.selected_asset_idx = check
-                            .latest
-                            .as_ref()
-                            .and_then(|rel| crate::updater::select_default_asset(&rel.assets))
-                            .unwrap_or(0);
-                        if check.update_available
-                            && let Some(ref rel) = check.latest
-                        {
-                            let msg = match self.lang {
-                                Lang::Zh => format!(
-                                    "发现新版本：{}（当前 v{}）",
-                                    rel.name, check.current_version
-                                ),
-                                Lang::En => format!(
-                                    "Update available: {} (current v{})",
-                                    rel.name, check.current_version
-                                ),
-                            };
-                            self.state.push_notification(NotificationKind::Info, msg);
-                        } else {
-                            self.state.push_notification(
-                                NotificationKind::Success,
-                                self.lang.t("当前已是最新版本", "You are already up to date"),
-                            );
-                        }
-                        self.state.app_update.last_check = Some(check);
-                    }
-                    Err(err) => {
-                        self.state.app_update.check_error = Some(err.clone());
-                        let msg = match self.lang {
-                            Lang::Zh => format!("检查更新失败：{err}"),
-                            Lang::En => format!("Update check failed: {err}"),
-                        };
-                        self.state.push_notification(NotificationKind::Error, msg);
-                    }
-                }
+                settings::show_update_result(result, self.lang, window, cx);
             }
             BridgeUpdate::AppUpdateDownloadProgress(progress) => {
                 if self.state.app_update.downloading {
@@ -734,6 +701,7 @@ impl ProxifierApp {
             }
             BridgeUpdate::AppUpdateDownloadFinished(result) => {
                 self.state.app_update.downloading = false;
+                self.state.app_update.download_progress = None;
                 match result {
                     Ok(path) => {
                         self.state.app_update.download_error = None;

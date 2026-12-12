@@ -47,7 +47,7 @@ const GITHUB_MIRROR_PREFIXES: &[&str] = &[
 
 const UPDATER_PREFS_FILENAME: &str = "updater.json";
 const MIN_MULTIPART_BYTES: u64 = 256 * 1024;
-const MAX_DOWNLOAD_THREADS: usize = 16;
+const DOWNLOAD_THREADS: usize = 4;
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Current application version from `Cargo.toml`.
@@ -61,28 +61,13 @@ pub enum UpdateChannel {
     Preview,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdatePreferences {
     pub channel: UpdateChannel,
-    pub download_threads: usize,
-}
-
-impl Default for UpdatePreferences {
-    fn default() -> Self {
-        Self {
-            channel: UpdateChannel::Stable,
-            download_threads: 4,
-        }
-    }
 }
 
 impl UpdatePreferences {
-    pub fn clamped(mut self) -> Self {
-        self.download_threads = self.download_threads.clamp(1, MAX_DOWNLOAD_THREADS);
-        self
-    }
-
     pub fn load() -> Self {
         let Some(path) = prefs_path() else {
             return Self::default();
@@ -103,16 +88,14 @@ impl UpdatePreferences {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw)
-            .map(Self::clamped)
-            .unwrap_or_default()
+        serde_json::from_str(&raw).unwrap_or_default()
     }
 
     fn save_to(self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(&self.clamped())
+        let body = serde_json::to_string_pretty(&self)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, body)?;
@@ -894,13 +877,12 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// Downloads `asset` into `dest_dir` using up to `threads` concurrent HTTP Range
+/// Downloads `asset` into `dest_dir` using concurrent HTTP Range
 /// workers when supported by the server, automatically falling back to mirror
 /// domains if the primary GitHub URL fails.
 pub async fn download_asset_multithreaded<F>(
     asset: &ReleaseAsset,
     dest_dir: &Path,
-    threads: usize,
     cancel_rx: watch::Receiver<bool>,
     on_progress: F,
 ) -> Result<PathBuf, DownloadError>
@@ -908,15 +890,13 @@ where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
     let candidates = download_url_candidates(&asset.download_url);
-    download_asset_from_candidates(asset, &candidates, dest_dir, threads, cancel_rx, on_progress)
-        .await
+    download_asset_from_candidates(asset, &candidates, dest_dir, cancel_rx, on_progress).await
 }
 
 async fn download_asset_from_candidates<F>(
     asset: &ReleaseAsset,
     candidate_urls: &[String],
     dest_dir: &Path,
-    threads: usize,
     cancel_rx: watch::Receiver<bool>,
     on_progress: F,
 ) -> Result<PathBuf, DownloadError>
@@ -935,7 +915,6 @@ where
             url,
             asset.size,
             dest_dir,
-            threads,
             cancel_rx.clone(),
             Arc::clone(&on_progress),
         )
@@ -960,7 +939,6 @@ async fn download_from_single_url<F>(
     download_url: &str,
     expected_size: u64,
     dest_dir: &Path,
-    threads: usize,
     cancel_rx: watch::Receiver<bool>,
     on_progress: Arc<F>,
 ) -> Result<PathBuf, DownloadError>
@@ -986,14 +964,12 @@ where
         return Err(DownloadError::Cancelled);
     }
 
-    let requested_threads = threads.clamp(1, MAX_DOWNLOAD_THREADS);
     let use_multipart = probe.supports_ranges
-        && requested_threads > 1
         && probe
             .total_bytes
             .is_some_and(|total| total >= MIN_MULTIPART_BYTES);
 
-    let active_threads = if use_multipart { requested_threads } else { 1 };
+    let active_threads = if use_multipart { DOWNLOAD_THREADS } else { 1 };
     let downloaded = Arc::new(AtomicU64::new(0));
 
     // Emit initial progress immediately so the UI shows active download state right away.
@@ -1309,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_round_trip_and_clamp_threads() {
+    fn preferences_preserve_channel_and_ignore_legacy_download_threads() {
         let dir = std::env::temp_dir().join(format!(
             "proxifier-updater-prefs-test-{}",
             std::process::id()
@@ -1317,14 +1293,13 @@ mod tests {
         let path = dir.join("updater.json");
         let _ = fs::remove_dir_all(&dir);
 
-        let prefs = UpdatePreferences {
-            channel: UpdateChannel::Preview,
-            download_threads: 64,
-        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"preview","download_threads":16}"#).unwrap();
+        let prefs = UpdatePreferences::load_from(&path);
+        assert_eq!(prefs.channel, UpdateChannel::Preview);
         prefs.save_to(&path).unwrap();
-        let loaded = UpdatePreferences::load_from(&path);
-        assert_eq!(loaded.channel, UpdateChannel::Preview);
-        assert_eq!(loaded.download_threads, MAX_DOWNLOAD_THREADS);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"channel": "preview"}));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1496,7 +1471,7 @@ mod tests {
         let candidates = vec![broken_url, mirror_url];
         let (_tx, rx) = watch::channel(false);
 
-        let saved = download_asset_from_candidates(&asset, &candidates, &dir, 4, rx, |_| {})
+        let saved = download_asset_from_candidates(&asset, &candidates, &dir, rx, |_| {})
             .await
             .expect("should download from mirror after primary fails");
         assert_eq!(fs::read(&saved).unwrap(), payload);
@@ -1621,7 +1596,7 @@ mod tests {
         let saw_multipart = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_mp_cb = Arc::clone(&saw_multipart);
 
-        let saved = download_asset_multithreaded(&asset, &dir, 4, rx, move |p| {
+        let saved = download_asset_multithreaded(&asset, &dir, rx, move |p| {
             if p.multipart && p.active_threads == 4 {
                 saw_mp_cb.store(true, Ordering::Relaxed);
             }
@@ -1652,9 +1627,12 @@ mod tests {
             size: payload.len() as u64,
         };
         let (_tx, rx) = watch::channel(false);
-        let saved = download_asset_multithreaded(&asset, &dir, 4, rx, |_| {})
-            .await
-            .expect("single-stream download should succeed");
+        let saved = download_asset_multithreaded(&asset, &dir, rx, |progress| {
+            assert!(!progress.multipart);
+            assert_eq!(progress.active_threads, 1);
+        })
+        .await
+        .expect("single-stream download should succeed");
 
         let got = fs::read(&saved).unwrap();
         assert_eq!(got, payload);
