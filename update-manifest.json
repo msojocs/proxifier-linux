@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-12T11:00:03Z",
+  "updated_at": "2026-12-12T11:09:18Z",
   "stable": {
     "tag_name": "v0.1.0",
     "name": "v0.1.0",
@@ -33,31 +33,31 @@
   },
   "preview": {
     "tag_name": "preview",
-    "name": "Preview (0.1.0~preview.d329b8b)",
+    "name": "Preview (0.1.1~preview.e375cbb)",
     "prerelease": true,
-    "published_at": "2026-12-12T10:25:50Z",
+    "published_at": "2026-12-12T11:09:18Z",
     "html_url": "https://github.com/msojocs/proxifier-linux/releases/tag/preview",
-    "body": "Automated preview build from main (d329b8b).",
+    "body": "Automated preview build from main (e375cbb).",
     "assets": [
       {
-        "name": "proxifier-linux-0.1.0.preview.d329b8b-aarch64.tar.gz",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0.preview.d329b8b-aarch64.tar.gz",
-        "size": 28937116
+        "name": "proxifier-linux-0.1.1.preview.e375cbb-aarch64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.1.preview.e375cbb-aarch64.tar.gz",
+        "size": 28936094
       },
       {
-        "name": "proxifier-linux-0.1.0.preview.d329b8b-x86_64.tar.gz",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.0.preview.d329b8b-x86_64.tar.gz",
-        "size": 28736813
+        "name": "proxifier-linux-0.1.1.preview.e375cbb-x86_64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux-0.1.1.preview.e375cbb-x86_64.tar.gz",
+        "size": 28735999
       },
       {
-        "name": "proxifier-linux_0.1.0.preview.d329b8b_amd64.deb",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0.preview.d329b8b_amd64.deb",
-        "size": 20527636
+        "name": "proxifier-linux_0.1.1.preview.e375cbb_amd64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.1.preview.e375cbb_amd64.deb",
+        "size": 20551196
       },
       {
-        "name": "proxifier-linux_0.1.0.preview.d329b8b_arm64.deb",
-        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.0.preview.d329b8b_arm64.deb",
-        "size": 19948068
+        "name": "proxifier-linux_0.1.1.preview.e375cbb_arm64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/preview/proxifier-linux_0.1.1.preview.e375cbb_arm64.deb",
+        "size": 19933586
       }
     ]
   }
