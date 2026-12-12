@@ -1,7 +1,36 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-12T10:25:50Z",
-  "stable": null,
+  "updated_at": "2026-12-12T11:00:03Z",
+  "stable": {
+    "tag_name": "v0.1.0",
+    "name": "v0.1.0",
+    "prerelease": false,
+    "published_at": "2026-12-12T11:00:03Z",
+    "html_url": "https://github.com/msojocs/proxifier-linux/releases/tag/v0.1.0",
+    "body": "",
+    "assets": [
+      {
+        "name": "proxifier-linux-0.1.0-aarch64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/v0.1.0/proxifier-linux-0.1.0-aarch64.tar.gz",
+        "size": 28934977
+      },
+      {
+        "name": "proxifier-linux-0.1.0-x86_64.tar.gz",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/v0.1.0/proxifier-linux-0.1.0-x86_64.tar.gz",
+        "size": 28734453
+      },
+      {
+        "name": "proxifier-linux_0.1.0_amd64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/v0.1.0/proxifier-linux_0.1.0_amd64.deb",
+        "size": 20527606
+      },
+      {
+        "name": "proxifier-linux_0.1.0_arm64.deb",
+        "download_url": "https://github.com/msojocs/proxifier-linux/releases/download/v0.1.0/proxifier-linux_0.1.0_arm64.deb",
+        "size": 19948062
+      }
+    ]
+  },
   "preview": {
     "tag_name": "preview",
     "name": "Preview (0.1.0~preview.d329b8b)",
