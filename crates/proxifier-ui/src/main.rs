@@ -79,7 +79,7 @@ fn open_main_window(
         ..TitleBar::window_options()
     };
 
-    let (window_handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("Proxifier for Linux");
         cx.new(move |cx| {
             let lang = context
@@ -97,16 +97,22 @@ fn open_main_window(
                 cx,
             )
         })
+    });
+
+    cx.spawn(async move |cx| match open_task.await {
+        Ok((window_handle, _)) => {
+            if let Some(token) = activation_token {
+                let _ = window_handle.update(cx, |_, window, _| {
+                    wayland_activation::activate_window_with_token(window, &token);
+                });
+            }
+            bridge.send(UiCommand::RefreshAll);
+        }
+        Err(err) => {
+            tracing::error!("failed to open Proxifier main window: {err:#}");
+        }
     })
-    .expect("failed to open Proxifier main window");
-
-    if let Some(token) = activation_token {
-        let _ = window_handle.update(cx, |_, window, _| {
-            wayland_activation::activate_window_with_token(window, &token);
-        });
-    }
-
-    bridge.send(UiCommand::RefreshAll);
+    .detach();
 }
 
 fn main() {
